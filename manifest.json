@@ -2,12 +2,12 @@
   "id": "provider-marvis",
   "name": "腾讯 Marvis",
   "version": "0.2.1",
-  "description": "腾讯 Marvis（yybadaccess）供应商：本地设备指纹现签 uskey，按平台自动选择签名实现",
+  "description": "腾讯 Marvis（yybadaccess）供应商包：复用本机 Marvis 客户端的 Beacon SDK 现签 uskey，支持 QQ/微信扫码登录、token 自动续期、账户余额与最近 20 次请求统计。使用步骤：① 设置 → 腾讯 Marvis 登录，扫码后粘贴回调 URL；② 设置 → 模型供应商 → 添加「腾讯 Marvis」，API Key 随便填（插件只使用登录态）。首次使用需本机安装 Marvis 客户端以提供签名库；非官方插件，与腾讯无关，仅供学习参考。",
   "author": "ai-sherry-dev",
   "category": "user",
   "providerApi": 1,
   "main": "index.js",
-  "icon": "assets/logo.svg",
+  "icon": "assets/icon.png",
   "provides": {
     "providerAdapters": "index.js",
     "providerTypes": [

@@ -3,7 +3,7 @@ name: 腾讯 Marvis
 description: 腾讯 Marvis（yybadaccess）——本地设备指纹现签 uskey，按平台自动适配
 protocol: marvis
 defaultApiUrl: https://yybadaccess.3g.qq.com/v1
-avatarUrl: assets/logo.svg
+avatarUrl: assets/icon.png
 models:
   - modelName: main-auto
     name: Marvis Auto（DeepSeek V4.1 Flash）

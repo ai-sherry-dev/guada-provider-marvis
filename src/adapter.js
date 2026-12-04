@@ -302,6 +302,37 @@ function safeParseMaybe(raw) {
   }
 }
 
+/**
+ * 粗略估算上下文 token（发请求前用，用于「最近请求」列表）。
+ *
+ * 不追求精确：中英混合按约 3 字符/token 折中，图片按 1000 token/张估。
+ * 真正的 prompt_tokens 以上游 usage 为准，仍会记在聚合统计里。
+ */
+function estimateContextTokens(system, messages) {
+  let chars = 0;
+  let images = 0;
+
+  if (system) chars += String(system).length;
+
+  for (const msg of messages || []) {
+    const content = msg && msg.content;
+    if (Array.isArray(content)) {
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text' && b.text) chars += String(b.text).length;
+        else if (b.type === 'tool-result') chars += String(b.content || '').length;
+        else if (b.type === 'tool-call') {
+          chars += String(b.name || '').length + String(b.arguments || '').length;
+        } else if (b.type === 'image' || b.type === 'file') images++;
+      }
+    } else if (typeof content === 'string') {
+      chars += content.length;
+    }
+  }
+
+  return Math.ceil(chars / 3) + images * 1000;
+}
+
 class MarvisAdapter {
   constructor(opts = {}) {
     this.protocol = 'marvis';
@@ -346,6 +377,8 @@ class MarvisAdapter {
       lastError: '', // 上次错误
       lastErrorAt: 0,
       inflight: 0, // 当前在途
+      // 最近 20 次上游请求的逐次记录（仅内存，重启清零）
+      recent: [],
     };
   }
 
@@ -635,18 +668,27 @@ class MarvisAdapter {
   async *chatCompletion(params) {
     const t0 = Date.now();
     const st = this.stats;
+    const model = canonSlot(params.model);
+    const context = estimateContextTokens(params.system, params.messages);
+
     st.requests++;
     st.inflight++;
     st.lastAt = t0;
-    st.lastModel = canonSlot(params.model);
+    st.lastModel = model;
 
-    /* 记一笔结果：成功/失败只算一次，中途 throw 也能走到 finally */
+    let firstTokenAt = 0;
+    let usage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0 };
     let settled = false;
+
+    /* 记一笔结果：成功/失败只算一次，中途 throw 也能走到 settle */
     const settle = (err) => {
       if (settled) return;
       settled = true;
+
+      const ms = Date.now() - t0;
       st.inflight--;
-      st.lastMs = Date.now() - t0;
+      st.lastMs = ms;
+
       if (err) {
         st.fail++;
         st.lastError = String(err.message || err).slice(0, 300);
@@ -655,10 +697,46 @@ class MarvisAdapter {
         st.ok++;
         st.lastOkAt = Date.now();
       }
+
+      const completion = usage.completionTokens || 0;
+      const cachedRaw = usage.cachedTokens;
+      const cached =
+        typeof cachedRaw === 'number'
+          ? cachedRaw
+          : Number(cachedRaw && cachedRaw.read) || 0;
+
+      st.recent.push({
+        at: t0,
+        model,
+        ok: !err,
+        context,
+        firstMs: firstTokenAt ? firstTokenAt - t0 : 0,
+        ms,
+        rate: completion > 0 && ms > 0
+          ? Math.round((completion / (ms / 1000)) * 10) / 10
+          : 0,
+        promptTokens: usage.promptTokens || 0,
+        completionTokens: completion,
+        cachedTokens: cached,
+        error: err ? String(err.message || err).slice(0, 200) : '',
+      });
+      if (st.recent.length > 20) st.recent.splice(0, st.recent.length - 20);
     };
 
     try {
-      yield* this._chatCompletion(params, t0, settle);
+      for await (const chunk of this._chatCompletion(params, t0)) {
+        if (!firstTokenAt && chunk && (chunk.type === 'text_delta' || chunk.type === 'reasoning_delta')) {
+          firstTokenAt = Date.now();
+        }
+        if (chunk && chunk.type === 'usage' && chunk.usage) {
+          usage = {
+            promptTokens: Number(chunk.usage.promptTokens) || 0,
+            completionTokens: Number(chunk.usage.completionTokens) || 0,
+            cachedTokens: chunk.usage.cachedTokens,
+          };
+        }
+        yield chunk;
+      }
       settle(null);
     } catch (e) {
       settle(e);
@@ -666,7 +744,7 @@ class MarvisAdapter {
     }
   }
 
-  async *_chatCompletion(params, t0, settle) {
+  async *_chatCompletion(params, t0) {
     const creds = await this.resolveCreds(params.providerConfig);
     const slot = canonSlot(params.model);
     const scene = DEFAULT_SCENE;
