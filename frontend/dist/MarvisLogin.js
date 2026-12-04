@@ -32,10 +32,11 @@
   var PLUGIN_ID = 'provider-marvis';
 
   var S = {
+    /* 设置页外层容器已有 p-4 + max-w-220，这里不再加 padding，只留间距 */
     root: {
-      padding: '20px 24px', fontSize: '13px', lineHeight: '1.6',
+      fontSize: '13px', lineHeight: '1.6',
       color: 'var(--gd-color-text)', display: 'flex', flexDirection: 'column',
-      gap: '14px', height: '100%', overflow: 'auto', maxWidth: '760px',
+      gap: '14px', width: '100%',
     },
     title: { fontSize: '17px', fontWeight: 600, margin: 0 },
     desc: { margin: 0, opacity: 0.75, fontSize: '12.5px' },
@@ -112,10 +113,31 @@
       });
 
       function call(method, args) {
-        if (!props.host || typeof props.host.call !== 'function') {
-          return Promise.reject(new Error('宿主未提供 host.call'));
+        /* 首选宿主注入的 host（main / conversation.side.panel 等容器型 slot 会有） */
+        if (props.host && typeof props.host.call === 'function') {
+          return props.host.call(pid.value, method, args);
         }
-        return props.host.call(pid.value, method, args);
+        /*
+         * 设置页的 slot 只传 props、不注入 host（见 SystemSettings.vue），
+         * 所以这里回落到全局共享的 apiService —— 它上面的 call() 就是
+         * POST /plugins/:id/rpc/:method，与 host.call 等价。
+         *
+         * 诊断：把实际拿到的对象形状带进报错，避免盲猜。
+         */
+        var win = (typeof window !== 'undefined') ? window : null;
+        var sh = win && win.__GuaDaShared__;
+        var api = sh && sh.pluginApi;
+        if (api && typeof api.call === 'function') {
+          return api.call(pid.value, method, args);
+        }
+        var diag = [
+          'window=' + (!!win),
+          '__GuaDaShared__=' + (!!sh),
+          'pluginApi=' + (!!api),
+          'pluginApi.call=' + (api && typeof api.call),
+          'pluginId=' + pid.value,
+        ].join(', ');
+        return Promise.reject(new Error('无法调用插件 RPC（' + diag + '）'));
       }
 
       async function reload() {
@@ -398,7 +420,8 @@
                 h('li', null, '登录态保存在本机插件目录，不会上传到任何地方。'),
                 h('li', null, 'QQ 登录有效期 30 天，微信约 2 小时，均会在临近过期时自动续期。'),
                 h('li', null, '续期失败时本页会显示「即将过期」，重新登录即可。'),
-                h('li', null, '在「设置 → 模型供应商」添加腾讯 Marvis 时，API Key 可留空 —— 会使用这里的登录态。'),
+                h('li', { style: { fontWeight: 600 } },
+                  '在「设置 → 模型供应商」添加腾讯 Marvis 时，API Key 随便填（如 sk-xxx）—— 插件会完全忽略它，只用这里的登录态。'),
               ],
             ),
           ]),

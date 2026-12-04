@@ -287,6 +287,21 @@ async function toDataUri(src) {
 
 /* ============================ 适配器 ============================ */
 
+/**
+ * 试着把 apiKey 解析成凭据；解析不出来返回 null（不抛）。
+ * 用于区分「用户填了真凭据」与「guada 塞的占位值」。
+ */
+function safeParseMaybe(raw) {
+  try {
+    const p = MarvisAdapter.parseCreds({ apiKey: raw });
+    if (p.kind === 'full' && p.openid && p.access) return p;
+    if (p.kind === 'code' && p.code) return p;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 class MarvisAdapter {
   constructor(opts = {}) {
     this.protocol = 'marvis';
@@ -346,8 +361,15 @@ class MarvisAdapter {
 
     /* 回调 URL 或纯 code */
     const cb = login.parseCallback(raw);
-    if (cb && (cb.code.length >= 16)) {
-      return { kind: 'code', ...cb };
+    /*
+     * 只认「从回调 URL 里抠出来的 code」或「长度足够、看起来像 OAuth code 的串」。
+     * 排除 sk- 之类明显是占位/API key 的值（它们含连字符或太短）。
+     */
+    if (cb && /^[A-Za-z0-9]{16,128}$/.test(cb.code)) {
+      const looksLikeUrl = /^https?:\/\//i.test(raw) || /code=/.test(raw);
+      if (looksLikeUrl || !/^sk-/i.test(raw)) {
+        return { kind: 'code', ...cb };
+      }
     }
 
     const parts = raw.split(':');
@@ -369,51 +391,69 @@ class MarvisAdapter {
   }
 
   /**
-   * 把 parseCreds 的结果解析成可直接用的凭据。
+   * 取本次请求要用的凭据。
    *
-   * - kind='full' → 若快过期就自动 refresh
-   * - kind='code' → 用授权码换一套新的（换完缓存起来，避免每次请求都换）
+   * ⚠ **完全忽略 providerConfig.apiKey**。
    *
-   * 缓存按 apiKey 原文做 key：用户改了配置自然失效。
+   * 原因：guada 的供应商编辑页不允许 API Key 留空，用户必然会被迫写点什么
+   * （`sk-xxx`、`placeholder`、`123`…）。那些值对 Marvis 没有任何意义，
+   * 真正的凭据由插件自己的登录页（设置 → 腾讯 Marvis 登录）扫码获得。
+   *
+   * 所以这里只认插件登录态：
+   *   1. 已登录 → 顺带检查是否临期，需要就自动续期
+   *   2. 未登录 → 明确告诉用户去哪登录
+   *
+   * 保留 apiKey 解析能力（parseCreds）是为了兼容想手动粘 JSON 的高级用法，
+   * 但那不是主路径 —— 只有当插件没有登录态时才会去看 apiKey。
    */
   async resolveCreds(providerConfig) {
-    /* 没配 apiKey：回落到已保存的凭据（登录后自动可用） */
-    const raw = String((providerConfig && providerConfig.apiKey) || '').trim();
-    if (!raw && this._fallbackCreds) {
+    /* 主路径：插件登录态 */
+    if (this._fallbackCreds) {
       const saved = this._fallbackCreds();
-      if (saved) {
+      if (saved && saved.openid && (saved.accessToken || saved.access)) {
         const base = {
           openid: saved.openid,
-          access: saved.accessToken,
-          refreshToken: saved.refreshToken,
-          guid: saved.guid,
-          loginType: saved.loginType,
-          expiresAt: saved.expiresAt,
+          access: saved.access || saved.accessToken,
+          refreshToken: saved.refreshToken || '',
+          guid: saved.guid || '',
+          loginType: saved.loginType || '1',
+          expiresAt: saved.expiresAt || 0,
         };
         return this._maybeRefresh(base, 'stored');
       }
-      throw new Error('Marvis 未登录：请先在插件里走一次扫码登录');
     }
 
-    const parsed = MarvisAdapter.parseCreds(providerConfig);
-    const cacheKey = String(providerConfig.apiKey || '');
-
-    /* 已登录的完整凭据：检查过期并续期 */
-    if (parsed.kind === 'full') {
-      const cached = this._credCache.get(cacheKey);
-      return this._maybeRefresh(cached || parsed, cacheKey);
+    /*
+     * 兜底：插件未登录时，看用户的 apiKey 里有没有手写凭据。
+     * 这条路径只服务「不想走 UI 登录、直接粘 JSON」的高级用户。
+     */
+    const raw = String((providerConfig && providerConfig.apiKey) || '').trim();
+    if (raw) {
+      const parsedRaw = safeParseMaybe(raw);
+      if (parsedRaw) {
+        const parsed = MarvisAdapter.parseCreds(providerConfig);
+        const cacheKey = raw;
+        if (parsed.kind === 'full') {
+          const cached = this._credCache.get(cacheKey);
+          return this._maybeRefresh(cached || parsed, cacheKey);
+        }
+        /* kind === 'code' → 继续走下面的换取流程 */
+        return this._exchangeAndCache(parsed, cacheKey);
+      }
     }
 
-    /* 回调 URL / 纯 code：换一套 */
-    const cached = this._credCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached;
+    throw new Error(
+      'Marvis 未登录。请打开「设置 → 腾讯 Marvis 登录」扫码登录后再使用（API Key 随便填，不影响）。',
+    );
+  }
 
+  /** 用授权码换一套凭据并缓存 */
+  async _exchangeAndCache(parsed, cacheKey) {
     const loginType = parsed.loginType || 'QC';
     const guid = this._deviceGuid;
     if (!guid) throw new Error('内部错误：设备 guid 未初始化');
 
     const acct = await login.exchangeCode(parsed.code, loginType, guid, parsed.state);
-    /* login.js 用 accessToken，本类其余地方用 access —— 统一一处 */
     const normalized = { ...acct, access: acct.accessToken, guid };
     this._credCache.set(cacheKey, normalized);
     try {

@@ -116,15 +116,22 @@ class MarvisProviderPlugin {
 
     this._registerLoginRpc(api);
 
-    /* 注册前端 UI：左导航全页「腾讯 Marvis」 */
+    /*
+     * 注册前端 UI。
+     *
+     * slot 名必须是 `settings` —— SystemSettings.vue 用
+     * `pluginSlots.resolve('settings')` 收集条目，并据此在设置页侧边栏
+     * 生成 `plugin:<id>:<component>` 入口。用 `main` 会变成左导航一级入口，
+     * 和「设置 → 模型供应商」的分组语义不符，所以放设置页。
+     */
     try {
       api.registerSlot({
-        name: 'main',
+        name: 'settings',
         component: 'MarvisLogin',
         mode: 'single',
         order: 60,
         loadMode: 'lazy',
-        meta: { label: '腾讯 Marvis', icon: 'assets/logo.svg' },
+        meta: { label: '腾讯 Marvis 登录' },
       });
     } catch (e) {
       api.log?.warn?.(`[provider-marvis] 注册 UI 失败: ${e.message}`);
