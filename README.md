@@ -1,0 +1,173 @@
+# provider-marvis
+
+腾讯 Marvis（`yybadaccess.3g.qq.com`）的 guada 供应商包。
+
+自带设备指纹签名能力，**不要求客户机安装 node、Python 或 Marvis 客户端**。
+
+## 为什么签名要放在独立二进制里
+
+Marvis 的模型网关要求每个请求带一个 `uskey`（设备指纹），由官方 Beacon SDK 现签。
+这个 SDK 依赖 `CFBundleGetMainBundle` 判断运行环境：
+
+| 宿主 | mainBundle | Beacon 结果 |
+|---|---|---|
+| 纯 Node / Go 二进制 | `nil` | ✅ 正常签出 |
+| Electron 进程 | `com.test.dmg`（Electron 伪造） | ❌ `CFArrayGetCount` 异常，qimei 恒空 |
+| Electron + `--no-sandbox` | 同上 | ❌ 同样失败 |
+| Electron `utilityProcess` | 仍在 Electron 内 | ❌ 同样失败 |
+
+官方客户端自己也避开这一点：`beacon_napi.node`（Electron 内）只做事件上报，
+真正签 uskey 的 `libbeacon_wrapper.dylib` 由**独立的 Python agent 进程**加载。
+
+本插件照抄这个思路，但用 **Go 静态二进制**代替 Python —— 体积小、无运行时依赖。
+
+## 架构
+
+```
+guada 后端 (Electron Node)
+└─ provider-marvis
+     ├─ index.js           注册 marvis 协议适配器
+     ├─ src/adapter.js     请求组装 / SSE 解析 / 图片转 data URI
+     ├─ src/signer-client.js
+     └─ spawn signer/bin/<platform>/marvis-signer
+          ├─ stdin/stdout JSONL 协议（零端口）
+          └─ dlopen signer/lib/<platform>/libbeacon_wrapper.dylib
+               └─ qimei36 + uskey 现签
+```
+
+## 插件自带的组件
+
+```
+signer/
+├── bin/
+│   └── darwin-arm64/marvis-signer      Go 二进制，2.9 MB
+└── lib/
+    └── darwin-arm64/
+        ├── libbeacon_wrapper.dylib     1.9 MB
+        └── BeaconAPI_Base.framework    2.4 MB
+```
+
+总计约 **7 MB**。
+
+## 安装
+
+```
+# guada 插件页 → 安装插件
+local:../plugins/provider-marvis
+```
+
+然后「设置 → 模型供应商 → 可添加的供应商 → 腾讯 Marvis」，填写凭据。
+
+## 凭据格式
+
+`apiKey` 字段填以下任一格式：
+
+**JSON（推荐）**
+```json
+{"openid":"oAN1i2...","access":"mv_3ME...","guid":"957d1a9e...","loginType":"2"}
+```
+
+**冒号分隔**
+```
+openid:access:guid:loginType
+```
+
+## 支持平台
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| macOS arm64 | ✅ 已验证 | |
+| Windows x64 | ⏳ 待构建 | 需要从 Windows 版 Marvis 客户端提取 `beacon_wrapper.dll` 等 |
+| Linux | ❌ 官方无客户端 | |
+
+## 构建
+
+```bash
+# 编译 Go 二进制 + 复制 Beacon 库到 signer/
+node scripts/build-signer.js
+
+# 指定 Beacon 库位置
+node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
+```
+
+构建脚本会自动：
+
+1. `go build` 出当前平台的二进制
+2. 复制 dylib 和 framework
+3. 修正 rpath 到同目录
+4. **重新签名**（`install_name_tool` 会破坏签名，不重签进程会被 SIGKILL，退出码 137）
+
+## 协议细节（实测）
+
+### 请求体
+
+```json
+{
+  "model": "deepseek-v4-pro-external",   // 必须是槽位名，真实模型名会 4130001
+  "messages": [...],
+  "stream": true,
+  "chatModelId": "hunyuan_gpt_175B_0404",
+  "supportFunctions": ["openAutoSearchSwitch", "autoInternetSearch"],
+  "chatModelExtInfo": "{\"modelId\":\"hunyuan_gpt_175B_0404\",...}",
+  "offsetOfHour": 8,
+  "offsetOfMinute": 0
+}
+```
+
+### 模型槽位
+
+| 槽位名（发上游） | 真实模型（响应里） | 图片 |
+|---|---|---|
+| `main-auto` | deepseek-v4-1-flash-261017 | ✅ |
+| `deepseek-v4-pro-external` | deepseek-v4-1-flash-261017 | ✅ |
+| `hy3-preview-agent` | deepseek-v4-flash-ga-260731 | |
+| `hy3-preview-agent-real` | hy3 | |
+| `claude-sonnet-4-6` | claude-sonnet-4-6 | ✅ |
+| `claude-opus-4-6` | claude-opus-4-6 | ✅ |
+| `gpt-5.4` | gpt-5.4-2026-03-05 | ✅ |
+| `hy-vision-2.0-instruct` | HY-Vision-2.0-Instruct | ✅ |
+
+### 响应格式
+
+`stream: true` 返回标准 OpenAI chunk：
+
+```json
+{"choices":[{"delta":{"reasoning_content":"思考...","content":"正文..."},"finish_reason":null}],"usage":{...}}
+```
+
+`usage` 在带 `finish_reason` 的那个事件里，与 `choices` 平级。
+
+### 图片
+
+**只接受** OpenAI 的 `image_url` + `data:` URI 内联：
+
+| 形态 | 结果 |
+|---|---|
+| `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` | ✅ |
+| 裸 base64 字符串 | ❌ |
+| `http(s)://` URL | ❌ |
+| Anthropic `{type:"image",source:{...}}` | ❌ |
+
+适配器会自动把 guada 的 `file://` / `http(s)` / 裸 base64 / data URI 统一转成 data URI。
+**不走 COS 上传**（网页版那套 `genUploadInfo` 流程不需要）。
+
+### 不支持的能力
+
+| 能力 | 结果 |
+|---|---|
+| gzip 请求体 | ❌ `4100400 非法请求`（实测） |
+| HTTP/2 | ✅ 支持，但不压缩 body |
+
+## 常见错误码
+
+| 码 | 含义 | 处理 |
+|---|---|---|
+| `4100403` | 登录态过期 | 重新登录 |
+| `4100404` | 风控拦截 | 换 uskey / 换出口 |
+| `4130001` | 无效模型 id | `model` 必须是槽位名 |
+| `4100400` | 非法请求 | 检查请求体格式（含 gzip 误用） |
+| `5104002` | 上游 RPC 故障 | Marvis 服务端问题，重试或换时段 |
+
+## 许可
+
+MIT

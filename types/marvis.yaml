@@ -1,0 +1,94 @@
+type: marvis
+name: 腾讯 Marvis
+description: 腾讯 Marvis（yybadaccess）——本地设备指纹现签 uskey，按平台自动适配
+protocol: marvis
+defaultApiUrl: https://yybadaccess.3g.qq.com/v1
+avatarUrl: assets/logo.svg
+models:
+  - modelName: main-auto
+    name: Marvis Auto（DeepSeek V4.1 Flash）
+    thinkingEfforts: [low, high, max]
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [tools, vision]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: deepseek-v4-pro-external
+    name: Marvis DeepSeek V4 Pro（固定路由）
+    thinkingEfforts: [low, high, max]
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [tools, vision]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: hy3-preview-agent
+    name: Marvis HY3 Flash
+    thinkingEfforts: [low, high, max]
+    modelType: text
+    config:
+      inputCapabilities: [text]
+      outputCapabilities: [text]
+      features: [tools]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: hy3-preview-agent-real
+    name: Marvis HY3
+    thinkingEfforts: [none, low, high]
+    modelType: text
+    config:
+      inputCapabilities: [text]
+      outputCapabilities: [text]
+      features: [tools]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: claude-sonnet-4-6
+    name: Marvis Claude Sonnet 4.6
+    thinkingEfforts: [low, medium, high, max]
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [tools, vision]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: claude-opus-4-6
+    name: Marvis Claude Opus 4.6
+    thinkingEfforts: [low, medium, high, max]
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [tools, vision]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: gpt-5.4
+    name: Marvis GPT-5.4
+    thinkingEfforts: [none, low, medium, high]
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [tools, vision]
+      contextWindow: 1000000
+      maxOutputTokens: 32000
+
+  - modelName: hy-vision-2.0-instruct
+    name: Marvis HY Vision 2.0
+    thinkingEfforts: false
+    modelType: text
+    config:
+      inputCapabilities: [text, image]
+      outputCapabilities: [text]
+      features: [vision]
+      contextWindow: 45056
+      maxOutputTokens: 16384

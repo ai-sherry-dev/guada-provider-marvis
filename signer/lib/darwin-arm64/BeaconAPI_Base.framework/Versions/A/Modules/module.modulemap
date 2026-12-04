@@ -1,0 +1,6 @@
+framework module BeaconAPI_Base {
+  umbrella header "BeaconAPI_Base.h"
+  export *
+
+  module * { export * }
+}

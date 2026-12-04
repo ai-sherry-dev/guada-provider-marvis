@@ -1,0 +1,9 @@
+# Windows 平台的二进制需从官方客户端提取后自行构建
+signer/bin/win32-x64/*
+signer/lib/win32-x64/*
+!signer/bin/win32-x64/.gitkeep
+!signer/lib/win32-x64/.gitkeep
+
+node_modules/
+*.log
+.DS_Store
