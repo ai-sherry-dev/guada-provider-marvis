@@ -478,22 +478,39 @@
         );
       }
 
-      /* 风险声明：非官方、与腾讯无关、账号风险自负 */
+      /* 风险声明：非官方、与腾讯无关、封号风险、仅供学习参考 */
       function disclaimerBlock() {
         return h(
           'div',
           {
             style: {
               ...S.card,
-              borderColor: 'rgba(127,127,127,.3)',
-              background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.06))',
+              borderColor: 'rgba(220,38,38,.55)',
+              borderWidth: '1.5px',
+              background: 'rgba(220,38,38,.055)',
             },
           },
           [
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
-              h('span', { style: { fontSize: '15px' } }, '⚠️'),
-              h('span', { style: S.label }, '风险声明'),
+              h('span', { style: { fontSize: '16px' } }, '🚫'),
+              h(
+                'span',
+                { style: { ...S.label, color: 'var(--gd-color-danger, #dc2626)' } },
+                '风险声明 · 使用前必读',
+              ),
             ]),
+
+            h(
+              'p',
+              {
+                style: {
+                  margin: 0, fontSize: '13px', lineHeight: '1.75',
+                  fontWeight: 600, color: 'var(--gd-color-danger, #dc2626)',
+                },
+              },
+              '⚠️ 使用本插件存在账号被封禁的风险，可能导致账号永久不可用。请务必仅用小号测试，不要在主账号上使用。',
+            ),
+
             h(
               'p',
               { style: { margin: 0, fontSize: '12.5px', lineHeight: '1.75' } },
@@ -501,18 +518,21 @@
                 h('b', null, '非官方插件。'),
                 'Marvis 是腾讯的产品，本插件只是把它自己的模型网关接到 guada 上，',
                 h('b', null, '与腾讯无关'),
-                '，也未获得腾讯的授权、认可或支持。',
+                '，也未获得腾讯的授权、认可或支持。本项目仅供学习与技术研究参考。',
               ],
             ),
+
             h(
               'ul',
-              { style: { margin: 0, paddingLeft: '18px', fontSize: '12.5px', lineHeight: '1.75', ...S.muted } },
+              { style: { margin: 0, paddingLeft: '18px', fontSize: '12.5px', lineHeight: '1.8', ...S.muted } },
               [
-                h('li', null, '本插件仅供个人学习研究使用，请勿用于商业用途。'),
-                h('li', null, '自动化调用可能违反服务方使用条款，存在账号被限流或封禁的风险，后果由使用者自负。'),
-                h('li', null, 'Marvis 随时可能变更协议或风控策略，届时本插件可能失效。'),
-                h('li', null, '登录凭据仅保存在本机，不会上传到任何第三方；但请自行保管好设备。'),
-                h('li', null, '请遵守 Marvis 及其服务方的使用条款。'),
+                h('li', null, '仅供学习、研究与技术交流参考，请勿用于任何商业用途或生产环境。'),
+                h('li', null, '自动化调用可能违反服务方使用条款，存在账号被限流、冻结或永久封禁的风险，后果由使用者自行承担。'),
+                h('li', null, '请优先使用小号/测试号；建议单号低频率使用，避免并发与批量调用。'),
+                h('li', null, 'Marvis 随时可能变更协议或风控策略，届时本插件可能失效，作者不承担任何责任。'),
+                h('li', null, '登录凭据仅保存在本机，不会上传到任何第三方；但请自行保管好设备与账号。'),
+                h('li', null, '使用本插件即表示你已阅读并同意上述声明，并承诺自行遵守 Marvis 及其服务方的使用条款。'),
+                h('li', null, '如不同意以上任何一条，请立即停止使用并卸载本插件。'),
               ],
             ),
           ],
@@ -527,10 +547,27 @@
             { style: S.desc },
             '凭证由本插件自己保管，登录一次后 token 过期会自动续期，无需手动维护。',
           ),
+          /* 顶部警示条：封号风险放最显眼的位置 */
           h(
-            'p',
-            { style: { margin: 0, fontSize: '12px', opacity: 0.55 } },
-            '非官方插件 · 与腾讯无关 · 仅供个人学习研究',
+            'div',
+            {
+              style: {
+                display: 'flex', alignItems: 'flex-start', gap: '8px',
+                padding: '10px 13px', borderRadius: '9px',
+                border: '1.5px solid rgba(220,38,38,.55)',
+                background: 'rgba(220,38,38,.07)',
+                fontSize: '12.5px', lineHeight: '1.7',
+                color: 'var(--gd-color-danger, #dc2626)',
+              },
+            },
+            [
+              h('span', { style: { fontSize: '15px', lineHeight: '1.4' } }, '⚠️'),
+              h('div', null, [
+                h('b', null, '非官方插件 · 与腾讯无关 · 有封号风险 · 仅供学习参考。'),
+                h('br'),
+                '请务必使用小号测试，不要在主账号上使用；使用后果由本人自行承担。',
+              ]),
+            ],
           ),
           accountBlock(),
           loginBlock(),
