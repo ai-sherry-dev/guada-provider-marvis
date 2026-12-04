@@ -39,29 +39,11 @@ function sh(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { stdio: 'inherit', ...opts });
 }
 
-/** 找 Beacon 库的默认位置（只查本机 Marvis 客户端，不写死开发机路径） */
-function defaultLibCandidates() {
-  if (process.platform === 'darwin') {
-    return [
-      '/Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib',
-      path.join(require('os').homedir(), 'Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib'),
-    ];
-  }
-  if (process.platform === 'win32') {
-    return [
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Marvis', 'beacon_wrapper.dll'),
-      'C:\\Program Files\\Marvis\\beacon_wrapper.dll',
-    ];
-  }
-  return [];
-}
-
 function findLib() {
+  /* 只有显式 --lib 才打包库。默认不复制：插件运行时自己扫描本机 Marvis 客户端，
+     复制进来反而会变成一份可能过期的快照。 */
   const i = process.argv.indexOf('--lib');
   if (i >= 0) return process.argv[i + 1];
-  for (const p of defaultLibCandidates()) {
-    if (p && fs.existsSync(p)) return p;
-  }
   return null;
 }
 
@@ -76,18 +58,17 @@ fs.mkdirSync(libDir, { recursive: true });
 /* 1. 编译 Go */
 const outBin = path.join(binDir, process.platform === 'win32' ? 'marvis-signer.exe' : 'marvis-signer');
 log(`编译 Go signer → ${outBin}`);
-sh(GO_BIN, ['build', '-o', outBin, '.'], {
+sh(GO_BIN, ['build', '-trimpath', '-ldflags=-s -w', '-o', outBin, '.'], {
   cwd: GO_SRC,
   env: { ...process.env, CGO_ENABLED: '1' },
 });
 
-/* 2. 复制 Beacon 库 */
+/* 2. 复制 Beacon 库（仅 --lib 显式指定时） */
 const srcLib = findLib();
 if (!srcLib) {
-  log('⚠️  未找到 libbeacon_wrapper.dylib');
-  log(`   请用 --lib <path> 指定，或把官方库放到以下任一位置：`);
-  for (const p of defaultLibCandidates()) log(`     ${p}`);
-  log(`   Go 二进制已编译好，缺库时插件会明确报错。`);
+  log('跳过复制签名库（运行时由插件自动扫描本机 Marvis 客户端）');
+  log('如需随包放一份库做调试，用 --lib <path> 显式指定。');
+  log(`✅ Go 二进制已编译: ${outBin}`);
   process.exit(0);
 }
 

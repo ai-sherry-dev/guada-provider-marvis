@@ -62,7 +62,7 @@ signer/
     └── darwin-arm64/                   签名库，**不随包分发**
 ```
 
-**只有 Go 二进制随包**（2.9 MB）。
+**只有 Go 二进制随包**（2.4 MB，已 strip）。
 
 签名库（`libbeacon_wrapper.dylib` + `BeaconAPI_Base.framework`）是腾讯的私有资产，
 公开仓库分发有版权风险，所以**运行时从你本机的 Marvis 客户端定位**。
@@ -138,17 +138,17 @@ openid:access:guid:loginType
 ## 构建
 
 ```bash
-# 只编译 Go 二进制（库由运行时自动扫描本机 Marvis，不需要打包）
+# 只编译 Go 二进制（库由运行时自动扫描本机 Marvis，默认不打包）
 node scripts/build-signer.js
 
-# 如果本机没装 Marvis，可以显式指定库位置（仅用于本地调试）
+# 显式打包一份库（仅用于本地调试；正常运行不需要）
 node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
 ```
 
 构建脚本会：
 
-1. `go build` 出当前平台的二进制 → `signer/bin/<platform>/`
-2. **如果给了 `--lib`**，顺带复制库并修正 rpath + 重签（`install_name_tool` 会破坏签名，
+1. `go build -trimpath -ldflags="-s -w"` 出当前平台的二进制 → `signer/bin/<platform>/`
+2. **只有给了 `--lib`** 才复制库并修正 rpath + 重签（`install_name_tool` 会破坏签名，
    不重签进程会被 SIGKILL，退出码 137）
 3. 库不会被提交进仓库（`.gitignore` 已排除 `signer/lib/*/`）
 
