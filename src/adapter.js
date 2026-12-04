@@ -324,6 +324,41 @@ class MarvisAdapter {
     this._onCredsRefreshed = opts.onCredsRefreshed || null;
     /* 没配 apiKey 时的回落来源（插件传 credStore.load） */
     this._fallbackCreds = opts.fallbackCreds || null;
+
+    /**
+     * 本次启动以来的请求统计（不持久化，进程退出即清零）。
+     *
+     * 只统计真正打到上游的请求；本地参数错误、未登录这种在发请求前就
+     * 抛出的不计入 ok/fail，但会记在 lastError 里方便排查。
+     */
+    this.stats = {
+      startedAt: Date.now(),
+      requests: 0, // 打到上游的总次数
+      ok: 0, // 成功（拿到 finish）
+      fail: 0, // 上游报错 / 流中断
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+      lastAt: 0, // 上次请求时间（ms）
+      lastOkAt: 0, // 上次成功时间（ms）
+      lastModel: '',
+      lastMs: 0, // 上次耗时
+      lastError: '', // 上次错误
+      lastErrorAt: 0,
+      inflight: 0, // 当前在途
+    };
+  }
+
+  /** 供 RPC 读取的快照（附带派生字段，避免前端重复算） */
+  statsSnapshot() {
+    const s = this.stats;
+    const now = Date.now();
+    return {
+      ...s,
+      uptimeMs: now - s.startedAt,
+      totalTokens: s.promptTokens + s.completionTokens,
+      successRate: s.requests ? Math.round((s.ok / s.requests) * 1000) / 10 : null,
+    };
   }
 
   /**
@@ -598,6 +633,40 @@ class MarvisAdapter {
    *   block_start → *_delta → block_end → usage → finish
    */
   async *chatCompletion(params) {
+    const t0 = Date.now();
+    const st = this.stats;
+    st.requests++;
+    st.inflight++;
+    st.lastAt = t0;
+    st.lastModel = canonSlot(params.model);
+
+    /* 记一笔结果：成功/失败只算一次，中途 throw 也能走到 finally */
+    let settled = false;
+    const settle = (err) => {
+      if (settled) return;
+      settled = true;
+      st.inflight--;
+      st.lastMs = Date.now() - t0;
+      if (err) {
+        st.fail++;
+        st.lastError = String(err.message || err).slice(0, 300);
+        st.lastErrorAt = Date.now();
+      } else {
+        st.ok++;
+        st.lastOkAt = Date.now();
+      }
+    };
+
+    try {
+      yield* this._chatCompletion(params, t0, settle);
+      settle(null);
+    } catch (e) {
+      settle(e);
+      throw e;
+    }
+  }
+
+  async *_chatCompletion(params, t0, settle) {
     const creds = await this.resolveCreds(params.providerConfig);
     const slot = canonSlot(params.model);
     const scene = DEFAULT_SCENE;
@@ -805,6 +874,12 @@ class MarvisAdapter {
       };
       if (typeof cachedTokens === 'number' && cachedTokens > 0) {
         u.cachedTokens = { read: cachedTokens };
+      }
+      /* 累计到本次启动的统计里 */
+      this.stats.promptTokens += promptTokens;
+      this.stats.completionTokens += completionTokens;
+      if (typeof cachedTokens === 'number' && cachedTokens > 0) {
+        this.stats.cachedTokens += cachedTokens;
       }
       yield { type: 'usage', usage: u };
     }

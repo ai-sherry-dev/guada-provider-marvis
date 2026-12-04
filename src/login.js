@@ -406,6 +406,111 @@ async function refreshToken(acct) {
   };
 }
 
+/* ---------------------------- 额度查询 ---------------------------- */
+
+/**
+ * 令牌钱包地址。响应（2026-12 实测）：
+ *   { code:0, data:{ openid, total_tokens:"10000000", used_tokens:"427052",
+ *                    frozen_tokens:"0", avail_tokens:"9572948",
+ *                    total_cost:0, status:1 } }
+ *
+ * ⚠ 数值是**字符串**，不是 JSON number，要宽松解析。
+ * ⚠ 这里的 token 是**计费 token**：cache_read×0 + (input+output)×0.5，
+ *   所以 1000 万计费额度 ≈ 2000 万~5000 万真实 token（看缓存命中率）。
+ */
+const WALLET_PATH = '/v3/marvis_get_wallet';
+
+/** 宽松取数：上游把数值写成字符串（"10000000"），也见过 number */
+function looseNum(v) {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') {
+    const n = Number(v.trim());
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+/**
+ * 读账户钱包额度。
+ *
+ * @param {{openid,accessToken,loginType,guid}} acct
+ * @returns {Promise<{total,used,frozen,avail,cost,status,resetsAt}>}
+ */
+async function fetchWallet(acct) {
+  const body = '{}';
+  const timestamp = String(Date.now());
+  const nonce = String(~~(Math.random() * 1e4));
+
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'User-Agent': MARVIS_UA,
+    'Ual-Access-Businessid': SIGN_BUSINESS_ID,
+    'Ual-Access-Timestamp': timestamp,
+    'Ual-Access-Nonce': nonce,
+    'Ual-Access-Signature': signRefreshRequest(body, timestamp, nonce),
+    'Ual-Access-Access-Token': acct.accessToken,
+    'Ual-Access-Login-Type': acct.loginType || '1',
+    'Ual-Access-Openid': acct.openid,
+  };
+  if (acct.guid) headers['Ual-Access-Guid'] = String(acct.guid);
+
+  const res = await fetch(`${BASE}${WALLET_PATH}`, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`额度返回非 JSON（${res.status}）：${text.slice(0, 160)}`);
+  }
+  if (json.code !== 0) {
+    throw new Error(`额度查询失败（code=${json.code}）：${json.msg || ''}`);
+  }
+  const d = json.data || {};
+
+  const total = looseNum(d.total_tokens);
+  const used = looseNum(d.used_tokens);
+  const frozen = looseNum(d.frozen_tokens);
+  let avail = looseNum(d.avail_tokens);
+  /* avail 缺省时自己算，别把「用完了」显示成「不限」 */
+  if (!avail && total > 0) avail = Math.max(0, total - used);
+
+  return {
+    total,
+    used,
+    frozen,
+    avail,
+    cost: looseNum(d.total_cost),
+    status: d.status ?? null,
+    resetsAt: nextResetAt(),
+  };
+}
+
+/**
+ * 下一个额度重置时间（北京时间次日 0 点）。
+ *
+ * 上游不返回重置时间，这是实测确认的规则。时区无关算法：
+ * 把「北京时间」映射到 UTC 字段上算，不依赖运行机器的时区。
+ */
+function nextResetAt(now = new Date()) {
+  const CN_OFFSET_MS = 8 * 3600_000;
+  const cn = new Date(now.getTime() + CN_OFFSET_MS);
+  const todayMidnightCN = Date.UTC(
+    cn.getUTCFullYear(),
+    cn.getUTCMonth(),
+    cn.getUTCDate(),
+  ) - CN_OFFSET_MS;
+  const next = todayMidnightCN <= now.getTime()
+    ? todayMidnightCN + 24 * 3600_000
+    : todayMidnightCN;
+  return next;
+}
+
 /* ---------------------------- 打开浏览器 ---------------------------- */
 
 /** 用系统默认浏览器打开 URL（不引入 Playwright） */
@@ -434,6 +539,8 @@ module.exports = {
   parseCallback,
   exchangeCode,
   refreshToken,
+  fetchWallet,
+  nextResetAt,
   openInBrowser,
   newDeviceGuid,
   parseSetCookies,

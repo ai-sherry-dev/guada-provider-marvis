@@ -362,6 +362,48 @@ class MarvisProviderPlugin {
         await this._persistCreds({ ...next, guid: c.guid });
         return { ok: true, expiresAt: next.expiresAt };
       },
+
+      /**
+       * 查询账户余额（令牌钱包）。
+       *
+       * 上游把额度叫「token」，但是**计费 token**：
+       * cache_read×0 + (input+output)×0.5，所以 1000 万额度
+       * ≈ 2000 万~5000 万真实 token（看缓存命中率）。
+       *
+       * @param {{ fresh?: boolean }} args  fresh=true 跳过 30s 缓存强制拉取
+       */
+      marvis_quota: async (args = {}) => {
+        const c = this._savedCreds;
+        if (!c) return { ok: false, error: '尚未登录' };
+
+        /* 30s 缓存：面板轮询不该每次都打上游 */
+        const TTL = 30_000;
+        const now = Date.now();
+        if (!args.fresh && this._quota && now - this._quotaAt < TTL) {
+          return { ok: true, cached: true, quota: this._quota };
+        }
+
+        try {
+          const q = await login.fetchWallet({
+            openid: c.openid,
+            accessToken: c.access,
+            loginType: c.loginType,
+            guid: c.guid,
+          });
+          this._quota = q;
+          this._quotaAt = now;
+          return { ok: true, cached: false, quota: q };
+        } catch (e) {
+          /* 失败不缓存，但把错误抛给 UI 显示 */
+          return { ok: false, error: String(e.message || e).slice(0, 300), quota: this._quota || null };
+        }
+      },
+
+      /** 本次启动以来的请求统计（不持久化） */
+      marvis_stats: async () => ({
+        ok: true,
+        stats: this.adapter.statsSnapshot(),
+      }),
     });
   }
 

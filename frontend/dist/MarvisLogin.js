@@ -28,6 +28,7 @@
   var ref = shared.vue.ref;
   var computed = shared.vue.computed;
   var onMounted = shared.vue.onMounted;
+  var onUnmounted = shared.vue.onUnmounted || shared.vue.onBeforeUnmount;
 
   var PLUGIN_ID = 'provider-marvis';
 
@@ -89,6 +90,13 @@
       padding: '3px 10px', borderRadius: '20px', fontSize: '12px',
       background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.12))',
     },
+    /* 小号按钮：卡片右上角的「刷新」用，不抢视觉 */
+    btnSm: {
+      padding: '3px 10px', borderRadius: '7px', fontSize: '11.5px',
+      border: '1px solid var(--gd-color-border, rgba(127,127,127,.35))',
+      background: 'transparent', color: 'inherit', cursor: 'pointer',
+      marginLeft: 'auto',
+    },
   };
 
   var MarvisLogin = {
@@ -107,6 +115,12 @@
       var callbackInput = ref('');
       var loginType = ref('QC');
       var showCallback = ref(false);
+      var quota = ref(null);
+      var quotaErr = ref('');
+      var quotaBusy = ref(false);
+      var stats = ref(null);
+      var statsTimer = null;
+      var quotaTimer = null;
 
       var pid = computed(function () {
         return props.pluginId || PLUGIN_ID;
@@ -145,10 +159,42 @@
         error.value = '';
         try {
           status.value = await call('marvis_login_status', {});
+          /* 已登录才拉余额和统计 */
+          if (status.value && status.value.signedIn) {
+            loadQuota(false);
+            loadStats();
+          }
         } catch (e) {
           error.value = String((e && e.message) || e);
         } finally {
           loading.value = false;
+        }
+      }
+
+      async function loadQuota(fresh) {
+        quotaBusy.value = true;
+        quotaErr.value = '';
+        try {
+          var r = await call('marvis_quota', { fresh: !!fresh });
+          if (r && r.ok && r.quota) {
+            quota.value = r.quota;
+          } else if (r && r.error) {
+            quotaErr.value = r.error;
+            if (r.quota) quota.value = r.quota; /* 有旧值就继续显示 */
+          }
+        } catch (e) {
+          quotaErr.value = String((e && e.message) || e);
+        } finally {
+          quotaBusy.value = false;
+        }
+      }
+
+      async function loadStats() {
+        try {
+          var r = await call('marvis_stats', {});
+          if (r && r.ok) stats.value = r.stats;
+        } catch (e) {
+          /* 统计失败不影响主流程，静默 */
         }
       }
 
@@ -223,7 +269,27 @@
         }
       }
 
-      onMounted(reload);
+      onMounted(function () {
+        reload();
+        /* 统计每 10s 自刷（只读内存，不打上游）；余额靠 30s 缓存，实际 60s 打一次上游 */
+        statsTimer = setInterval(function () {
+          if (status.value && status.value.signedIn) {
+            loadStats();
+          }
+        }, 10_000);
+        quotaTimer = setInterval(function () {
+          if (status.value && status.value.signedIn && !quotaBusy.value) {
+            loadQuota(false);
+          }
+        }, 60_000);
+      });
+
+      if (onUnmounted) {
+        onUnmounted(function () {
+          if (statsTimer) clearInterval(statsTimer);
+          if (quotaTimer) clearInterval(quotaTimer);
+        });
+      }
 
       function statusBadge() {
         if (loading.value) {
@@ -311,6 +377,150 @@
               { style: S.btnDanger, disabled: busy.value, onClick: doLogout },
               '退出登录',
             ),
+          ]),
+        ]);
+      }
+
+      /* 数字格式化：10000000 → 1000万，427052 → 42.7万 */
+      function fmtNum(n) {
+        n = Number(n) || 0;
+        if (n >= 1e8) return (n / 1e8).toFixed(2).replace(/\.?0+$/, '') + ' 亿';
+        if (n >= 1e4) return (n / 1e4).toFixed(1).replace(/\.0$/, '') + ' 万';
+        return String(Math.round(n));
+      }
+
+      /* 相对时间：刚刚 / 3 分钟前 / 2 小时前 */
+      function ago(ts) {
+        if (!ts) return '—';
+        var d = Date.now() - ts;
+        if (d < 0) d = 0;
+        var s = Math.floor(d / 1000);
+        if (s < 10) return '刚刚';
+        if (s < 60) return s + ' 秒前';
+        var m = Math.floor(s / 60);
+        if (m < 60) return m + ' 分钟前';
+        var hr = Math.floor(m / 60);
+        if (hr < 24) return hr + ' 小时前';
+        return Math.floor(hr / 24) + ' 天前';
+      }
+
+      /* 余额卡片（令牌钱包） */
+      function quotaBlock() {
+        var q = quota.value;
+        if (!q || !q.total) {
+          if (quotaErr.value) {
+            return h('div', { style: S.card }, [
+              h('div', { style: S.row }, [
+                h('span', { style: S.label }, '账户余额'),
+                h('button', { style: S.btnSm, disabled: quotaBusy.value, onClick: function () { loadQuota(true); } },
+                  quotaBusy.value ? '读取中…' : '重试'),
+              ]),
+              h('p', { style: { ...S.muted, margin: 0 } }, '读取失败：' + quotaErr.value),
+            ]);
+          }
+          return null;
+        }
+
+        var pct = q.total > 0 ? (q.used / q.total) * 100 : 0;
+        var barColor = pct > 90 ? '#dc2626' : pct > 70 ? '#d97706' : '#16a34a';
+        var resetsAt = q.resetsAt ? new Date(q.resetsAt) : null;
+
+        return h('div', { style: S.card }, [
+          h('div', { style: S.row }, [
+            h('span', { style: S.label }, '账户余额（计费 token）'),
+            h('button', {
+              style: S.btnSm,
+              disabled: quotaBusy.value,
+              onClick: function () { loadQuota(true); },
+            }, quotaBusy.value ? '读取中…' : '刷新'),
+          ]),
+
+          /* 主数字：剩余额度 */
+          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '8px', marginTop: '4px' } }, [
+            h('span', { style: { fontSize: '24px', fontWeight: 700, color: barColor } }, fmtNum(q.avail)),
+            h('span', { style: { ...S.muted, fontSize: '12.5px' } }, '/ ' + fmtNum(q.total) + ' 可用'),
+          ]),
+
+          /* 进度条 */
+          h('div', {
+            style: {
+              height: '7px', borderRadius: '4px', overflow: 'hidden',
+              background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.18))',
+              margin: '8px 0 10px',
+            },
+          }, [
+            h('div', {
+              style: { width: Math.min(100, pct).toFixed(1) + '%', height: '100%', background: barColor, borderRadius: '4px' },
+            }),
+          ]),
+
+          h('div', { style: { ...S.muted, display: 'flex', flexDirection: 'column', gap: '3px' } }, [
+            h('div', null, '已用 ' + fmtNum(q.used) + '（' + pct.toFixed(2) + '%）' +
+              (q.frozen ? ' · 冻结 ' + fmtNum(q.frozen) : '')),
+            resetsAt
+              ? h('div', null, '重置时间：' + resetsAt.toLocaleString('zh-CN', {
+                  timeZone: 'Asia/Shanghai', hour12: false,
+                  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+                }) + '（北京时间 0 点）')
+              : null,
+            h('div', { style: { fontSize: '11.5px', opacity: .85 } },
+              '注：这是计费 token，缓存命中不计费、输入输出按五折计，所以实际可用 token 约为显示的 2~5 倍。'),
+          ]),
+        ]);
+      }
+
+      /* 本次启动以来的请求统计（不持久化） */
+      function statsBlock() {
+        var s = stats.value;
+        if (!s) return null;
+
+        var cells = [
+          { k: '请求次数', v: String(s.requests) },
+          { k: '成功 / 失败', v: s.ok + ' / ' + s.fail },
+          { k: '成功率', v: s.successRate == null ? '—' : s.successRate + '%' },
+          { k: '在途', v: String(s.inflight) },
+          { k: '输入 token', v: fmtNum(s.promptTokens) },
+          { k: '输出 token', v: fmtNum(s.completionTokens) },
+          { k: '缓存命中', v: fmtNum(s.cachedTokens) },
+          { k: '上次耗时', v: s.lastMs ? (s.lastMs / 1000).toFixed(2) + 's' : '—' },
+        ];
+
+        return h('div', { style: S.card }, [
+          h('div', { style: S.row }, [
+            h('span', { style: S.label }, '本次启动统计'),
+            h('button', { style: S.btnSm, onClick: function () { loadStats(); } }, '刷新'),
+          ]),
+
+          /* 两列网格 */
+          h('div', {
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(105px, 1fr))',
+              gap: '8px',
+              marginTop: '4px',
+            },
+          }, cells.map(function (c) {
+            return h('div', {
+              style: {
+                padding: '8px 10px', borderRadius: '8px',
+                background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.09))',
+              },
+            }, [
+              h('div', { style: { fontSize: '11.5px', opacity: .7 } }, c.k),
+              h('div', { style: { fontSize: '15px', fontWeight: 600, marginTop: '2px' } }, c.v),
+            ]);
+          })),
+
+          h('div', { style: { ...S.muted, display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '9px' } }, [
+            h('div', null, '上次请求：' + ago(s.lastAt) +
+              (s.lastModel ? '（' + s.lastModel + '）' : '')),
+            s.lastOkAt ? h('div', null, '上次成功：' + ago(s.lastOkAt)) : null,
+            s.lastError
+              ? h('div', { style: { color: 'var(--gd-color-danger, #dc2626)', wordBreak: 'break-word' } },
+                  '上次错误（' + ago(s.lastErrorAt) + '）：' + s.lastError)
+              : null,
+            h('div', { style: { fontSize: '11.5px', opacity: .85 } },
+              '统计仅保留在内存里，重启 guada 后清零。'),
           ]),
         ]);
       }
@@ -664,6 +874,8 @@
           ),
           signerBlock(),
           accountBlock(),
+          quotaBlock(),
+          statsBlock(),
           loginBlock(),
           firstLineHint(),
 
