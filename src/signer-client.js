@@ -52,12 +52,13 @@ class SignerClient {
 
   /** 解析二进制与动态库路径（都内置在插件里，不依赖客户端安装） */
   resolvePaths() {
+    /* 一律转绝对路径：spawn 时的 cwd 不一定是插件目录 */
     if (!this.binPath) {
       const dir = path.join(this.rootDir, 'bin', platformDir());
-      this.binPath = path.join(dir, binName());
+      this.binPath = path.resolve(dir, binName());
     }
     if (!this.libPath) {
-      this.libPath = path.join(this.rootDir, 'lib', platformDir(), this.libFileName());
+      this.libPath = path.resolve(this.rootDir, 'lib', platformDir(), this.libFileName());
     }
     return { bin: this.binPath, lib: this.libPath };
   }
