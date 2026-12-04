@@ -24,9 +24,7 @@ const SIGNER_ROOT = path.join(ROOT, 'signer');
 
 const GO_BIN =
   process.env.GO_BIN ||
-  ['/Users/donggua/work/workbuddy/.tools/go/bin/go', '/usr/local/bin/go', '/opt/homebrew/bin/go'].find((p) =>
-    fs.existsSync(p),
-  ) ||
+  ['/usr/local/bin/go', '/opt/homebrew/bin/go', '/usr/bin/go'].find((p) => fs.existsSync(p)) ||
   'go';
 
 function log(m) {
@@ -41,14 +39,12 @@ function sh(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { stdio: 'inherit', ...opts });
 }
 
-/** 找 Beacon 库的默认位置 */
+/** 找 Beacon 库的默认位置（只查本机 Marvis 客户端，不写死开发机路径） */
 function defaultLibCandidates() {
   if (process.platform === 'darwin') {
     return [
       '/Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib',
       path.join(require('os').homedir(), 'Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib'),
-      // 开发机上的解包目录
-      '/Users/donggua/work/workbuddy/marvis-analysis/mac-native/libbeacon_wrapper.dylib',
     ];
   }
   if (process.platform === 'win32') {

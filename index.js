@@ -268,8 +268,16 @@ class MarvisProviderPlugin {
 
       /** 查询当前登录状态（不需要传 apiKey，读插件已存的凭据） */
       marvis_login_status: async () => {
+        /* 顺带报告签名库状态：UI 可以据此提示用户装 Marvis 或手动放库 */
+        let signer = null;
+        try {
+          signer = this.signer.diagnostics();
+        } catch (e) {
+          signer = { error: String(e.message || e) };
+        }
+
         const c = this._savedCreds;
-        if (!c) return { ok: true, signedIn: false };
+        if (!c) return { ok: true, signedIn: false, signer };
         const left = c.expiresAt ? c.expiresAt - Date.now() : 0;
         return {
           ok: true,
@@ -281,7 +289,17 @@ class MarvisProviderPlugin {
           expiresInMinutes: c.expiresAt ? Math.round(left / 60000) : null,
           canRefresh: !!c.refreshToken,
           needsRefresh: !!c.expiresAt && left < 5 * 60_000,
+          signer,
         };
+      },
+
+      /** 重新扫描签名库（用户刚装了 Marvis 或手动放了库之后调用） */
+      marvis_rescan_lib: async () => {
+        /* 清掉缓存让下次 resolveLib 重新走一遍 */
+        this.signer.libPath = null;
+        this.signer.libSource = null;
+        const d = this.signer.diagnostics();
+        return { ok: true, signer: d };
       },
 
       /** 退出登录：清掉已存凭据 */
@@ -318,18 +336,25 @@ class MarvisProviderPlugin {
     const appKey = APP_KEY[process.platform];
     if (!appKey) throw new Error(`不支持的平台: ${process.platform}`);
 
-    const { bin, lib } = this.signer.resolvePaths();
+    /* Go 二进制随包分发（我们自己的资产） */
+    const bin = this.signer.resolveBin();
     if (!fs.existsSync(bin)) {
       throw new Error(
         `缺少 signer 二进制: ${bin}\n` +
           `插件包未包含 ${process.platform}-${process.arch} 的签名组件。`,
       );
     }
-    if (!fs.existsSync(lib)) {
-      throw new Error(
-        `缺少 Beacon 动态库: ${lib}\n` +
-          `插件包未包含 ${process.platform}-${process.arch} 的 Beacon 库。`,
-      );
+
+    /*
+     * 签名库不随包分发 —— 运行时从本机 Marvis 客户端定位。
+     * 找不到时 signer.init() 会抛出带手工指引的错误（LIB_NOT_FOUND）。
+     */
+    const libInfo = this.signer.resolveLib();
+    if (!libInfo) {
+      const err = new Error('未找到 Marvis 签名库');
+      err.code = 'LIB_NOT_FOUND';
+      err.guide = this.signer.diagnostics().guide;
+      throw err;
     }
 
     const r = await this.signer.init(appKey, CLIENT_VERSION);

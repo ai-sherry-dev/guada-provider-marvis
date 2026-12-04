@@ -315,6 +315,99 @@
         ]);
       }
 
+      /* 签名库状态：找不到时给出完整手工指引 */
+      function signerBlock() {
+        var s = status.value;
+        var sg = s && s.signer;
+        if (!sg) return null;
+
+        var ok = !!sg.lib;
+        var srcLabel =
+          sg.libSource === 'env'
+            ? '环境变量指定'
+            : sg.libSource === 'plugin'
+              ? '插件目录（手动放置）'
+              : sg.libSource === 'marvis-app'
+                ? '从本机 Marvis 客户端扫描到'
+                : '';
+
+        return h(
+          'div',
+          {
+            style: {
+              ...S.card,
+              borderColor: ok ? 'rgba(22,163,74,.45)' : 'rgba(220,38,38,.55)',
+              borderWidth: ok ? '1px' : '1.5px',
+              background: ok ? 'rgba(22,163,74,.045)' : 'rgba(220,38,38,.055)',
+            },
+          },
+          [
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+              h('span', { style: { fontSize: '15px' } }, ok ? '🔐' : '🧩'),
+              h('span', { style: S.label }, '签名库（Beacon SDK）'),
+              h('span', {
+                style: {
+                  ...S.badge,
+                  background: ok ? 'rgba(22,163,74,.14)' : 'rgba(220,38,38,.14)',
+                },
+              }, [
+                h('span', { style: [S.dot, { background: ok ? '#16a34a' : '#dc2626' }] }),
+                ok ? '已就绪' : '未找到',
+              ]),
+            ]),
+
+            ok
+              ? h('div', { style: { ...S.muted, display: 'flex', flexDirection: 'column', gap: '3px' } }, [
+                  h('div', null, '来源：' + srcLabel),
+                  h('div', null, '路径：' + sg.lib),
+                  sg.framework
+                    ? h('div', null, 'Framework：' + sg.framework)
+                    : null,
+                ])
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } }, [
+                  h('p', { style: { margin: 0, fontSize: '12.5px', lineHeight: '1.7', color: 'var(--gd-color-danger, #dc2626)' } },
+                    '未找到 Marvis 的签名库。签名库不随插件分发（那是腾讯的私有资产），需要从你本机的 Marvis 客户端取。'),
+                  h('pre', {
+                    style: {
+                      margin: 0, padding: '10px 12px', borderRadius: '8px',
+                      background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.1))',
+                      fontSize: '11.5px', lineHeight: '1.65', whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word', maxHeight: '320px', overflow: 'auto',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    },
+                  }, sg.guide || '（无指引）'),
+                  h('div', { style: S.row }, [
+                    h('button', { style: S.btnPrimary, disabled: busy.value, onClick: rescanLib },
+                      busy.value ? '扫描中…' : '重新扫描'),
+                    h('button', { style: S.btn, onClick: function () { startLogin(loginType.value); } },
+                      '去登录（若库已就绪）'),
+                  ]),
+                ]),
+          ],
+        );
+      }
+
+      async function rescanLib() {
+        busy.value = true;
+        error.value = '';
+        info.value = '';
+        try {
+          var r = await call('marvis_rescan_lib', {});
+          if (r && r.signer && r.signer.lib) {
+            info.value = '已找到签名库：' + r.signer.lib;
+            await reload();
+          } else {
+            error.value = '仍然没找到。请确认 Marvis 已安装，或按上面步骤手动放置。';
+            status.value = status.value || {};
+            status.value.signer = r && r.signer;
+          }
+        } catch (e) {
+          error.value = String((e && e.message) || e);
+        } finally {
+          busy.value = false;
+        }
+      }
+
       function loginBlock() {
         var s = status.value;
         if (s && s.signedIn) return null;
@@ -569,6 +662,7 @@
               ]),
             ],
           ),
+          signerBlock(),
           accountBlock(),
           loginBlock(),
           firstLineHint(),

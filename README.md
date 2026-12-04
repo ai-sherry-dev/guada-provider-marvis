@@ -57,14 +57,52 @@ guada 后端 (Electron Node)
 ```
 signer/
 ├── bin/
-│   └── darwin-arm64/marvis-signer      Go 二进制，2.9 MB
+│   └── darwin-arm64/marvis-signer      Go 二进制，我们自己的，随包分发
 └── lib/
-    └── darwin-arm64/
-        ├── libbeacon_wrapper.dylib     1.9 MB
-        └── BeaconAPI_Base.framework    2.4 MB
+    └── darwin-arm64/                   签名库，**不随包分发**
 ```
 
-总计约 **7 MB**。
+**只有 Go 二进制随包**（2.9 MB）。
+
+签名库（`libbeacon_wrapper.dylib` + `BeaconAPI_Base.framework`）是腾讯的私有资产，
+公开仓库分发有版权风险，所以**运行时从你本机的 Marvis 客户端定位**。
+
+### 签名库的查找顺序
+
+1. 环境变量 `MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib`
+2. 插件目录 `signer/lib/<platform>/`（用户手动放置）
+3. **自动扫描本机 Marvis 客户端**
+
+macOS 的扫描方式：
+
+- 固定路径：`/Applications/Marvis.app`、`~/Applications/Marvis.app`
+- Spotlight：`mdfind 'kMDItemCFBundleIdentifier == "com.tencent.mac.marvis"'`
+  （能覆盖改名或装在非标准目录的副本）
+
+Windows：
+
+- 固定路径：`%LOCALAPPDATA%\Programs\Marvis`、`C:\Program Files\Marvis`
+- 注册表：`HKCU\Software\Tencent\Marvis` 的 `InstallPath`
+
+### 找不到时会怎样
+
+插件页（设置 → 腾讯 Marvis 登录）会显示红色「未找到」状态，并给出**完整的手工指引**：
+
+```
+【方式一】安装 Marvis 客户端（推荐）
+  从 https://marvis.qq.com 下载并安装。插件会自动取库。
+
+【方式二】手动放置
+  cp "/Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib" \
+     "<插件目录>/signer/lib/darwin-arm64/"
+  cp -R "/Applications/Marvis.app/Contents/Frameworks/BeaconAPI_Base.framework" \
+     "<插件目录>/signer/lib/darwin-arm64/"
+
+【方式三】环境变量
+  MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib
+```
+
+放好之后点「重新扫描」即可，不用重启。
 
 ## 安装
 
@@ -100,19 +138,19 @@ openid:access:guid:loginType
 ## 构建
 
 ```bash
-# 编译 Go 二进制 + 复制 Beacon 库到 signer/
+# 只编译 Go 二进制（库由运行时自动扫描本机 Marvis，不需要打包）
 node scripts/build-signer.js
 
-# 指定 Beacon 库位置
+# 如果本机没装 Marvis，可以显式指定库位置（仅用于本地调试）
 node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
 ```
 
-构建脚本会自动：
+构建脚本会：
 
-1. `go build` 出当前平台的二进制
-2. 复制 dylib 和 framework
-3. 修正 rpath 到同目录
-4. **重新签名**（`install_name_tool` 会破坏签名，不重签进程会被 SIGKILL，退出码 137）
+1. `go build` 出当前平台的二进制 → `signer/bin/<platform>/`
+2. **如果给了 `--lib`**，顺带复制库并修正 rpath + 重签（`install_name_tool` 会破坏签名，
+   不重签进程会被 SIGKILL，退出码 137）
+3. 库不会被提交进仓库（`.gitignore` 已排除 `signer/lib/*/`）
 
 ## 协议细节（实测）
 
