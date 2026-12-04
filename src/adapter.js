@@ -20,6 +20,7 @@
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const login = require('./login');
 
 /* ============================ 常量 ============================ */
 
@@ -300,31 +301,155 @@ class MarvisAdapter {
     this.clientVersion = opts.clientVersion || '1.60.1111';
     this.qimeiCache = '';
     this.qimeiAt = 0;
+    /* 凭据缓存：apiKey 原文 → 解析后的账号（含续期后的新 token） */
+    this._credCache = new Map();
+    /* 设备 guid：登录换 code 必须带，且后续请求要用同一个 */
+    this._deviceGuid = opts.deviceGuid || login.newDeviceGuid();
+    /* 续期成功后的回写回调（插件用它落盘） */
+    this._onCredsRefreshed = opts.onCredsRefreshed || null;
+    /* 没配 apiKey 时的回落来源（插件传 credStore.load） */
+    this._fallbackCreds = opts.fallbackCreds || null;
   }
 
   /**
-   * 解析 providerConfig.apiKey。
-   * 支持两种格式：
-   *   1) JSON: {"openid":"...","access":"...","guid":"...","loginType":"2"}
-   *   2) 冒号分隔: openid:access:guid:loginType
+   * 解析 providerConfig.apiKey。支持四种输入：
+   *
+   *   1) 完整凭据 JSON（登录后自动写入，或手动粘）
+   *      {"openid":"...","access":"...","guid":"...","loginType":"2","refreshToken":"...","expiresAt":123}
+   *
+   *   2) 冒号分隔：openid:access:guid:loginType
+   *
+   *   3) **回调 URL**（推荐给用户：扫完码直接粘地址栏）
+   *      https://yybadaccess.3g.qq.com/marvis_client_login/marvis_oauth?login_type=QC&code=XXX&state=YYY
+   *      适配器会用它换 token（异步，见 resolveCreds）
+   *
+   *   4) 纯 code
+   *
+   * 注意 3/4 需要网络请求，parseCreds 只做形状识别，实际换取在 resolveCreds。
    */
   static parseCreds(providerConfig) {
     const raw = String((providerConfig && providerConfig.apiKey) || '').trim();
     if (!raw) throw new Error('Marvis 未配置凭据（apiKey 为空）');
+
     if (raw.startsWith('{')) {
       const j = JSON.parse(raw);
       return {
+        kind: 'full',
         openid: String(j.openid || ''),
         access: String(j.access || j.accessToken || ''),
         guid: String(j.guid || ''),
         loginType: String(j.loginType || '1'),
+        refreshToken: String(j.refreshToken || j.refresh_token || ''),
+        expiresAt: Number(j.expiresAt || 0),
       };
     }
-    const parts = raw.split(':');
-    if (parts.length < 4) {
-      throw new Error('Marvis 凭据格式无效，需 openid:access:guid:loginType 或 JSON');
+
+    /* 回调 URL 或纯 code */
+    const cb = login.parseCallback(raw);
+    if (cb && (cb.code.length >= 16)) {
+      return { kind: 'code', ...cb };
     }
-    return { openid: parts[0], access: parts[1], guid: parts[2], loginType: parts[3] };
+
+    const parts = raw.split(':');
+    if (parts.length >= 4) {
+      return {
+        kind: 'full',
+        openid: parts[0],
+        access: parts[1],
+        guid: parts[2],
+        loginType: parts[3],
+        refreshToken: '',
+        expiresAt: 0,
+      };
+    }
+
+    throw new Error(
+      'Marvis 凭据格式无效。支持：回调 URL、纯 code、openid:access:guid:loginType、或 JSON',
+    );
+  }
+
+  /**
+   * 把 parseCreds 的结果解析成可直接用的凭据。
+   *
+   * - kind='full' → 若快过期就自动 refresh
+   * - kind='code' → 用授权码换一套新的（换完缓存起来，避免每次请求都换）
+   *
+   * 缓存按 apiKey 原文做 key：用户改了配置自然失效。
+   */
+  async resolveCreds(providerConfig) {
+    /* 没配 apiKey：回落到已保存的凭据（登录后自动可用） */
+    const raw = String((providerConfig && providerConfig.apiKey) || '').trim();
+    if (!raw && this._fallbackCreds) {
+      const saved = this._fallbackCreds();
+      if (saved) {
+        const base = {
+          openid: saved.openid,
+          access: saved.accessToken,
+          refreshToken: saved.refreshToken,
+          guid: saved.guid,
+          loginType: saved.loginType,
+          expiresAt: saved.expiresAt,
+        };
+        return this._maybeRefresh(base, 'stored');
+      }
+      throw new Error('Marvis 未登录：请先在插件里走一次扫码登录');
+    }
+
+    const parsed = MarvisAdapter.parseCreds(providerConfig);
+    const cacheKey = String(providerConfig.apiKey || '');
+
+    /* 已登录的完整凭据：检查过期并续期 */
+    if (parsed.kind === 'full') {
+      const cached = this._credCache.get(cacheKey);
+      return this._maybeRefresh(cached || parsed, cacheKey);
+    }
+
+    /* 回调 URL / 纯 code：换一套 */
+    const cached = this._credCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached;
+
+    const loginType = parsed.loginType || 'QC';
+    const guid = this._deviceGuid;
+    if (!guid) throw new Error('内部错误：设备 guid 未初始化');
+
+    const acct = await login.exchangeCode(parsed.code, loginType, guid, parsed.state);
+    /* login.js 用 accessToken，本类其余地方用 access —— 统一一处 */
+    const normalized = { ...acct, access: acct.accessToken, guid };
+    this._credCache.set(cacheKey, normalized);
+    try {
+      this._onCredsRefreshed?.(normalized);
+    } catch {}
+    return normalized;
+  }
+
+  /**
+   * 快过期就续期；续期失败不阻断（可能只是网络抖动，旧 token 说不定还能用）。
+   * 续期成功后回写插件存储。
+   */
+  async _maybeRefresh(base, cacheKey) {
+    if (!base.openid || !base.access) {
+      throw new Error('Marvis 凭据不完整：缺 openid 或 access token');
+    }
+    const soon = base.expiresAt && base.expiresAt - Date.now() < 5 * 60_000;
+    if (!soon || !base.refreshToken) return base;
+
+    try {
+      const next = await login.refreshToken({
+        openid: base.openid,
+        accessToken: base.access,
+        refreshToken: base.refreshToken,
+        loginType: base.loginType,
+        guid: base.guid,
+      });
+      const normalized = { ...base, ...next, access: next.accessToken };
+      if (cacheKey) this._credCache.set(cacheKey, normalized);
+      try {
+        this._onCredsRefreshed?.(normalized);
+      } catch {}
+      return normalized;
+    } catch {
+      return base;
+    }
   }
 
   /** 确保 qimei 就绪（Beacon 首次启动需联网审计，之后缓存 10 分钟） */
@@ -433,7 +558,7 @@ class MarvisAdapter {
    *   block_start → *_delta → block_end → usage → finish
    */
   async *chatCompletion(params) {
-    const creds = MarvisAdapter.parseCreds(params.providerConfig);
+    const creds = await this.resolveCreds(params.providerConfig);
     const slot = canonSlot(params.model);
     const scene = DEFAULT_SCENE;
     const agentTag = DEFAULT_AGENT_TAG;

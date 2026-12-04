@@ -10,7 +10,17 @@
   "icon": "assets/logo.svg",
   "provides": {
     "providerAdapters": "index.js",
-    "providerTypes": ["types/*.yaml"],
+    "providerTypes": [
+      "types/*.yaml"
+    ],
     "assets": "assets"
-  }
+  },
+  "apiVersion": 4,
+  "entries": {
+    "backend": "index.js",
+    "frontend": "frontend/dist"
+  },
+  "permissions": [
+    "http"
+  ]
 }

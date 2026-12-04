@@ -7,3 +7,6 @@ signer/lib/win32-x64/*
 node_modules/
 *.log
 .DS_Store
+
+# 登录凭据（含 refresh token，绝不入库）
+creds.json

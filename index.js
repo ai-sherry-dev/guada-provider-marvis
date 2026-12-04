@@ -23,6 +23,8 @@ const path = require('path');
 
 const { SignerClient } = require('./src/signer-client');
 const { MarvisAdapter } = require('./src/adapter');
+const login = require('./src/login');
+const { CredStore } = require('./src/cred-store');
 
 /** Beacon appKey（各平台不同，来自官方客户端 resources/.env） */
 const APP_KEY = {
@@ -33,6 +35,29 @@ const APP_KEY = {
 
 const CLIENT_VERSION = '1.60.1111';
 
+/**
+ * 把各种来源的凭据对象统一成内部形状。
+ *
+ * 兼容两种字段命名：
+ *   - 文件（CredStore）：accessToken
+ *   - 设置 / apiKey（JSON）：access
+ */
+function normalizeStored(v) {
+  if (!v || typeof v !== 'object') return null;
+  const openid = String(v.openid || '');
+  const access = String(v.access || v.accessToken || '');
+  if (!openid || !access) return null;
+  return {
+    openid,
+    access,
+    refreshToken: String(v.refreshToken || v.refresh_token || ''),
+    guid: String(v.guid || ''),
+    loginType: String(v.loginType || '1'),
+    expiresAt: Number(v.expiresAt || 0),
+    nickname: String(v.nickname || ''),
+  };
+}
+
 class MarvisProviderPlugin {
   constructor() {
     this.manifest = require('./manifest.json');
@@ -40,14 +65,41 @@ class MarvisProviderPlugin {
     this.adapter = null;
     this.initPromise = null;
     this.initError = null;
+    this.credStore = new CredStore();
   }
 
   async onLoad(api) {
+    this.api = api;
+
+    /**
+     * 凭据来源，按优先级：
+     *   1. 插件设置 plugin:provider-marvis 的 `credentials`（登录页写入）
+     *   2. 插件目录下的 creds.json（手动放置 / 旧版本）
+     *   3. 供应商配置的 apiKey（用户手动粘贴）
+     */
+    this.credStore = new CredStore();
+    let fromSettings = null;
+    try {
+      fromSettings = await api.getValue?.('credentials', null);
+    } catch {
+      /* 老版本 api 没有 getValue */
+    }
+    this._savedCreds = normalizeStored(fromSettings) || normalizeStored(this.credStore.load());
+
     this.signer = new SignerClient({
       rootDir: path.join(__dirname, 'signer'),
       timeout: Number(process.env.MARVIS_SIGNER_TIMEOUT_MS || 30000),
     });
-    this.adapter = new MarvisAdapter({ signer: this.signer, clientVersion: CLIENT_VERSION });
+    this.adapter = new MarvisAdapter({
+      signer: this.signer,
+      clientVersion: CLIENT_VERSION,
+      /* 续期成功后回写（设置 + 文件各存一份） */
+      onCredsRefreshed: (acct) => {
+        this._persistCreds(acct).catch(() => {});
+      },
+      /* 没配 apiKey 时回落到已保存的凭据 */
+      fallbackCreds: () => this._savedCreds,
+    });
 
     /* 异步初始化，不阻塞插件加载 */
     this.initPromise = this._initSigner().catch((e) => {
@@ -62,12 +114,197 @@ class MarvisProviderPlugin {
       adapter: this.adapter,
     });
 
+    this._registerLoginRpc(api);
+
+    /* 注册前端 UI：左导航全页「腾讯 Marvis」 */
+    try {
+      api.registerSlot({
+        name: 'main',
+        component: 'MarvisLogin',
+        mode: 'single',
+        order: 60,
+        loadMode: 'lazy',
+        meta: { label: '腾讯 Marvis', icon: 'assets/logo.svg' },
+      });
+    } catch (e) {
+      api.log?.warn?.(`[provider-marvis] 注册 UI 失败: ${e.message}`);
+    }
+
     const appKey = APP_KEY[process.platform];
     api.log?.info?.(
       appKey
         ? `[provider-marvis] 已加载（${process.platform}/${process.arch}）`
         : `[provider-marvis] 不支持当前平台: ${process.platform}`,
     );
+  }
+
+  /** 把凭据同时写入插件设置和文件（两处冗余，任一处可用） */
+  async _persistCreds(acct) {
+    const normalized = normalizeStored(acct);
+    if (!normalized) return;
+    this._savedCreds = normalized;
+    try {
+      await this.api?.setValue?.('credentials', normalized);
+    } catch {}
+    try {
+      this.credStore.save(acct);
+    } catch {}
+  }
+
+  /**
+   * 登录相关 RPC（供前端「添加供应商」流程调用）。
+   *
+   * 三个方法配合使用：
+   *   marvis_login_start   → 返回授权 URL（同时用系统浏览器打开），并把 state 暂存
+   *   marvis_login_submit  → 用户粘回回调 URL，换 token，**返回可直接填入 apiKey 的 JSON**
+   *   marvis_login_status  → 查询当前登录状态 / token 剩余有效期
+   */
+  _registerLoginRpc(api) {
+    const pending = new Map(); // state → { loginType, guid, at }
+
+    api.registerRpc({
+      /**
+       * 开始登录。
+       * @param {{ loginType?: 'QC'|'WX', openBrowser?: boolean }} args
+       * @returns {{ ok, loginType, guid, state, url, hint }}
+       */
+      marvis_login_start: async (args = {}) => {
+        const loginType = args.loginType === 'WX' ? 'WX' : 'QC';
+        const guid = login.newDeviceGuid();
+        const url = login.authorizeUrl(loginType, guid);
+
+        /* state：QQ 是随机小数（在 URL 里），微信是 guid —— 都从 URL 里回读 */
+        let state = '';
+        try {
+          state = new URL(url).searchParams.get('state') || '';
+        } catch {}
+        pending.set(state || guid, { loginType, guid, at: Date.now() });
+
+        /* 默认用系统浏览器打开（不用 Playwright）；失败不阻断，返回 URL 让用户手点 */
+        let opened = false;
+        if (args.openBrowser !== false) {
+          try {
+            await login.openInBrowser(url);
+            opened = true;
+          } catch (e) {
+            api.log?.warn?.(`[provider-marvis] 打开浏览器失败: ${e.message}`);
+          }
+        }
+
+        return {
+          ok: true,
+          loginType,
+          guid,
+          state: state || guid,
+          url,
+          opened,
+          hint:
+            loginType === 'QC'
+              ? '用 QQ 扫码授权。完成后浏览器会跳到 yybadaccess.3g.qq.com，请把**地址栏的完整 URL** 复制回来。'
+              : '用微信扫码授权。完成后浏览器会跳到 yybadaccess.3g.qq.com，请把**地址栏的完整 URL** 复制回来。',
+        };
+      },
+
+      /**
+       * 提交回调 URL，换取登录态。
+       * @param {{ callbackUrl: string, guid?: string, loginType?: string }} args
+       * @returns {{ ok, credentials, hint }}  credentials 是可直接写入 apiKey 的 JSON 字符串
+       */
+      marvis_login_submit: async (args = {}) => {
+        const raw = String(args.callbackUrl || '').trim();
+        if (!raw) throw new Error('请粘贴回调地址');
+
+        const cb = login.parseCallback(raw);
+        if (!cb) {
+          throw new Error('无法从粘贴内容里识别授权码。请复制浏览器地址栏的完整 URL');
+        }
+
+        /* 优先用 start 阶段记录的 guid（换 code 必须与授权时一致） */
+        const key = cb.state || args.guid || '';
+        const rec = pending.get(key) || pending.get(args.guid || '');
+        const guid = (rec && rec.guid) || args.guid;
+        const loginType = (rec && rec.loginType) || cb.loginType || args.loginType || 'QC';
+
+        if (!guid) {
+          throw new Error('缺少设备 guid：请先调用 marvis_login_start 再提交回调');
+        }
+
+        const acct = await login.exchangeCode(cb.code, loginType, guid, cb.state);
+        pending.delete(key);
+
+        /* ⚠ 必须先落盘再做别的：code 是一次性的，丢了就只能重新扫码 */
+        await this._persistCreds({ ...acct, guid: acct.guid || guid });
+
+        const credentials = {
+          openid: acct.openid,
+          access: acct.accessToken,
+          refreshToken: acct.refreshToken,
+          guid: acct.guid || guid,
+          loginType: acct.loginType,
+          expiresAt: acct.expiresAt,
+          nickname: acct.nickname || '',
+        };
+
+        return {
+          ok: true,
+          credentials: JSON.stringify(credentials),
+          info: {
+            openid: acct.openid,
+            nickname: acct.nickname || '',
+            loginType: acct.loginType,
+            expiresAt: new Date(acct.expiresAt).toISOString(),
+            hasRefreshToken: !!acct.refreshToken,
+          },
+          hint: '把 credentials 的值整个填进供应商的 API Key 输入框。之后 token 过期会自动续期。',
+        };
+      },
+
+      /** 查询当前登录状态（不需要传 apiKey，读插件已存的凭据） */
+      marvis_login_status: async () => {
+        const c = this._savedCreds;
+        if (!c) return { ok: true, signedIn: false };
+        const left = c.expiresAt ? c.expiresAt - Date.now() : 0;
+        return {
+          ok: true,
+          signedIn: true,
+          openid: c.openid,
+          nickname: c.nickname || '',
+          loginType: c.loginType,
+          expiresAt: c.expiresAt || null,
+          expiresInMinutes: c.expiresAt ? Math.round(left / 60000) : null,
+          canRefresh: !!c.refreshToken,
+          needsRefresh: !!c.expiresAt && left < 5 * 60_000,
+        };
+      },
+
+      /** 退出登录：清掉已存凭据 */
+      marvis_logout: async () => {
+        this._savedCreds = null;
+        try {
+          await this.api?.setValue?.('credentials', null);
+        } catch {}
+        try {
+          this.credStore.clear();
+        } catch {}
+        return { ok: true };
+      },
+
+      /** 手动触发一次续期（UI 上的「刷新 token」按钮） */
+      marvis_refresh: async () => {
+        const c = this._savedCreds;
+        if (!c) throw new Error('尚未登录');
+        if (!c.refreshToken) throw new Error('没有 refresh token，无法续期');
+        const next = await login.refreshToken({
+          openid: c.openid,
+          accessToken: c.access,
+          refreshToken: c.refreshToken,
+          loginType: c.loginType,
+          guid: c.guid,
+        });
+        await this._persistCreds({ ...next, guid: c.guid });
+        return { ok: true, expiresAt: next.expiresAt };
+      },
+    });
   }
 
   async _initSigner() {
@@ -110,3 +347,4 @@ class MarvisProviderPlugin {
 
 module.exports = MarvisProviderPlugin;
 module.exports.MarvisProviderPlugin = MarvisProviderPlugin;
+module.exports.MarvisAdapter = MarvisAdapter;

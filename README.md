@@ -171,3 +171,53 @@ node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
 ## 许可
 
 MIT
+
+## 登录（插件自带 UI）
+
+插件在 guada 左导航注册了「腾讯 Marvis」页面，**不需要碰供应商编辑页**。
+
+### 流程
+
+```
+左导航「腾讯 Marvis」
+  → 点「QQ 登录」/「微信登录」
+  → 系统浏览器自动打开腾讯授权页（不需要 Playwright）
+  → 扫码授权
+  → 浏览器跳到 yybadaccess.3g.qq.com/...?code=XXX
+     （页面显示 -109 是正常的，见下方说明）
+  → 复制地址栏完整 URL，粘回插件页
+  → 点「完成登录」
+  → 状态变「已登录」，自动保存凭据
+```
+
+之后在「设置 → 模型供应商」添加腾讯 Marvis 时，**API Key 可以留空** —— 插件会使用已登录的凭据。
+
+### 为什么授权后浏览器显示 -109
+
+服务端的参数检查要求请求头带 `Ual-Access-Guid`。浏览器直接访问回调地址时不会带这个头，
+所以返回 `-109 RC_PARAMS_INVALID`。
+
+但 `-109` 发生在 code 校验**之前**，所以 code 没有被消费。插件随后用 Node 带上 guid
+重新请求，就能正常换取 token。
+
+（这也是 magpie 用 CDP 拦截回调、不让浏览器真正访问的原因。我们采用「让浏览器访问 + 手动粘贴」
+的简化方案，效果一样，但不需要浏览器自动化。）
+
+### RPC 方法
+
+| 方法 | 说明 |
+|---|---|
+| `marvis_login_start({loginType})` | 生成授权 URL 并用系统浏览器打开 |
+| `marvis_login_submit({callbackUrl})` | 换取 token 并保存 |
+| `marvis_login_status()` | 查询登录状态、剩余有效期 |
+| `marvis_refresh()` | 手动续期 |
+| `marvis_logout()` | 清除登录态 |
+
+### 凭据存储
+
+两处冗余，任一可用：
+
+1. 插件设置 `plugin:provider-marvis` 的 `credentials` 键（通过 `api.setValue`）
+2. 插件目录下的 `creds.json`（权限 0600）
+
+token 临近过期（< 5 分钟）时，适配器会自动用 refresh token 续期并回写。
