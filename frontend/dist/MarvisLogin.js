@@ -393,6 +393,132 @@
         ]);
       }
 
+      /* 提示句：Marvis 上游会按 system 首行判定放行，这句是实测能过的厂商自身身份句。
+         注意是「提示用户去智能体里填」，不是自动改写 —— 插件不碰用户的提示词。 */
+      var FIRST_LINE = "You are Marvis, Tencent's AI assistant.";
+
+      var copied = ref(false);
+
+      function copyFirstLine() {
+        var done = function () {
+          copied.value = true;
+          setTimeout(function () { copied.value = false; }, 1800);
+        };
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(FIRST_LINE).then(done, function () {});
+            return;
+          }
+        } catch (e) {}
+        /* 兜底：老环境用 execCommand */
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = FIRST_LINE;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          done();
+        } catch (e) {}
+      }
+
+      function firstLineHint() {
+        return h(
+          'div',
+          {
+            style: {
+              ...S.card,
+              borderColor: 'var(--gd-color-warning, #d97706)',
+              background: 'rgba(217,119,6,.07)',
+            },
+          },
+          [
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+              [
+                h('span', { style: { fontSize: '15px' } }, '💡'),
+                h('span', { style: { ...S.label, color: 'var(--gd-color-warning, #d97706)' } },
+                  '建议：在所使用智能体的提示词首行填这句话'),
+              ],
+            ),
+            h(
+              'p',
+              { style: { margin: 0, ...S.muted } },
+              'Marvis 上游会依据 system 提示词的**首行**做身份判定。首行若是被拉黑的 agent 身份句（如某些第三方客户端的默认首行），请求会被 403 拦截。把首行换成下面这句（厂商自己的身份句）可稳定通过。',
+            ),
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex', alignItems: 'center', gap: '8px',
+                  padding: '9px 12px', borderRadius: '8px',
+                  background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.12))',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  fontSize: '12.5px', wordBreak: 'break-all',
+                },
+              },
+              [
+                h('span', { style: { flex: 1 } }, FIRST_LINE),
+                h(
+                  'button',
+                  { style: { ...S.btn, padding: '3px 10px', flexShrink: 0 }, onClick: copyFirstLine },
+                  copied.value ? '✓ 已复制' : '复制',
+                ),
+              ],
+            ),
+            h(
+              'p',
+              { style: { margin: 0, ...S.muted } },
+              '只需改首行这一句，其余提示词保持原样。插件不会自动改写你的提示词。',
+            ),
+          ],
+        );
+      }
+
+      /* 风险声明：非官方、与腾讯无关、账号风险自负 */
+      function disclaimerBlock() {
+        return h(
+          'div',
+          {
+            style: {
+              ...S.card,
+              borderColor: 'rgba(127,127,127,.3)',
+              background: 'var(--gd-color-surface-subtle, rgba(127,127,127,.06))',
+            },
+          },
+          [
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+              h('span', { style: { fontSize: '15px' } }, '⚠️'),
+              h('span', { style: S.label }, '风险声明'),
+            ]),
+            h(
+              'p',
+              { style: { margin: 0, fontSize: '12.5px', lineHeight: '1.75' } },
+              [
+                h('b', null, '非官方插件。'),
+                'Marvis 是腾讯的产品，本插件只是把它自己的模型网关接到 guada 上，',
+                h('b', null, '与腾讯无关'),
+                '，也未获得腾讯的授权、认可或支持。',
+              ],
+            ),
+            h(
+              'ul',
+              { style: { margin: 0, paddingLeft: '18px', fontSize: '12.5px', lineHeight: '1.75', ...S.muted } },
+              [
+                h('li', null, '本插件仅供个人学习研究使用，请勿用于商业用途。'),
+                h('li', null, '自动化调用可能违反服务方使用条款，存在账号被限流或封禁的风险，后果由使用者自负。'),
+                h('li', null, 'Marvis 随时可能变更协议或风控策略，届时本插件可能失效。'),
+                h('li', null, '登录凭据仅保存在本机，不会上传到任何第三方；但请自行保管好设备。'),
+                h('li', null, '请遵守 Marvis 及其服务方的使用条款。'),
+              ],
+            ),
+          ],
+        );
+      }
+
       return function render() {
         return h('div', { style: S.root }, [
           h('h1', { style: S.title }, '腾讯 Marvis'),
@@ -401,8 +527,14 @@
             { style: S.desc },
             '凭证由本插件自己保管，登录一次后 token 过期会自动续期，无需手动维护。',
           ),
+          h(
+            'p',
+            { style: { margin: 0, fontSize: '12px', opacity: 0.55 } },
+            '非官方插件 · 与腾讯无关 · 仅供个人学习研究',
+          ),
           accountBlock(),
           loginBlock(),
+          firstLineHint(),
 
           loading.value
             ? h('p', { style: S.muted }, '正在读取登录状态…')
@@ -425,6 +557,8 @@
               ],
             ),
           ]),
+
+          disclaimerBlock(),
         ]);
       };
     },
