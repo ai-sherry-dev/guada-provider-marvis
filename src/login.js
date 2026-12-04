@@ -284,16 +284,42 @@ function normalizeExpiry(v, loginType) {
 
 /* ---------------------------- 续期 ---------------------------- */
 
-const REFRESH_PATH = '/marvis_client_login/marvis_refresh_token';
+/**
+ * 官方 Windows 客户端（1.60.3600.x）使用的新续期接口：
+ *   POST /marvis_client/marvis_refresh_token
+ * 且请求必须带一套签名头（不是旧版的 /marvis_client_login/marvis_refresh_token）。
+ *
+ * 签名算法（来自客户端 offline-pack 的 se()）：
+ *   signature = md5(body + timestamp + accessKey + nonce)
+ * 其中 businessId 固定 marvis_client，accessKey 见下。
+ */
+const REFRESH_PATH = '/marvis_client/marvis_refresh_token';
+const LEGACY_REFRESH_PATH = '/marvis_client_login/marvis_refresh_token';
+const SIGN_BUSINESS_ID = 'marvis_client';
+const SIGN_ACCESS_KEY = 'fpzkeTlcGLVP37qiOWd29MyaOqaJYxMi';
+
+/** 存储里 loginType 是 '1'/'2'（用于 Ual-Access-Login-Type），续期 body 要 QC/WX */
+function loginTypeName(v) {
+  const s = String(v || '').toUpperCase();
+  if (s === '2' || s === 'WX' || s === 'WXAPP') return 'WX';
+  if (s === '1' || s === 'QC') return 'QC';
+  return s || 'QC';
+}
+
+function signRefreshRequest(body, timestamp, nonce) {
+  return crypto
+    .createHash('md5')
+    .update(`${body}${timestamp}${SIGN_ACCESS_KEY}${nonce}`, 'utf8')
+    .digest('hex');
+}
 
 /**
  * 用 refresh_token 续期。
  *
- * ⚠ 端点必须是 POST /marvis_client_login/marvis_refresh_token，
- *   不是 GET /v3/marvis_refresh_token（那个恒定 -109）。
- * ⚠ 返回是「只重置有效期，access_token 不变」语义（实测）。
+ * 新接口返回 JSON：{ code:0, user_info:{ access_token, refresh_token, expires_in } }
+ * 旧接口（/marvis_client_login/...）在部分旧服务端仍可用，作为兜底。
  *
- * @param {{openid,accessToken,refreshToken,loginType}} acct
+ * @param {{openid,accessToken,refreshToken,loginType,guid}} acct
  */
 async function refreshToken(acct) {
   if (!acct.refreshToken) throw new Error('没有 refresh_token，无法续期');
@@ -303,27 +329,61 @@ async function refreshToken(acct) {
       openId: acct.openid,
       refreshToken: acct.refreshToken,
       accessToken: acct.accessToken,
-      /* ⚠ 恒为 "Marvis"，不是 Ual-Access-Login-Type */
-      loginType: 'Marvis',
+      // ⚠ 官方客户端这里传的是 QC / WX（不是数字，也不是 "Marvis"）
+      loginType: loginTypeName(acct.loginType),
     },
   });
 
-  const res = await fetch(`${BASE}${REFRESH_PATH}`, {
+  const timestamp = String(Date.now());
+  const nonce = String(~~(Math.random() * 1e4));
+  const signature = signRefreshRequest(body, timestamp, nonce);
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': MARVIS_UA,
+    'Ual-Access-Businessid': SIGN_BUSINESS_ID,
+    'Ual-Access-Timestamp': timestamp,
+    'Ual-Access-Nonce': nonce,
+    'Ual-Access-Signature': signature,
+  };
+  if (acct.guid) headers['Ual-Access-Guid'] = String(acct.guid);
+
+  let res = await fetch(`${BASE}${REFRESH_PATH}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': MARVIS_UA,
-      'Ual-Access-Guid': acct.guid || '',
-    },
+    headers,
     body,
     signal: AbortSignal.timeout(30_000),
   });
-
-  const text = await res.text();
-  let json;
+  let text = await res.text();
+  let json = null;
   try {
     json = JSON.parse(text);
   } catch {
+    json = null;
+  }
+
+  // 新接口不可用时回退旧接口（旧版 macOS 服务端兼容路径）。
+  if (!json && (res.status === 400 || res.status === 404)) {
+    const legacy = await fetch(`${BASE}${LEGACY_REFRESH_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': MARVIS_UA,
+        'Ual-Access-Guid': acct.guid || '',
+      },
+      body,
+      signal: AbortSignal.timeout(30_000),
+    });
+    text = await legacy.text();
+    res = legacy;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+
+  if (!json) {
     throw new Error(`续期返回非 JSON（${res.status}）：${text.slice(0, 200)}`);
   }
 

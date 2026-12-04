@@ -47,6 +47,128 @@ function findLib() {
   return null;
 }
 
+/* ------------------------------ Windows ------------------------------ */
+
+/**
+ * Windows 不编译 Go：官方客户端的 `beacon_napi.node` 本身就能在 Node/Electron
+ * 里签名（Windows 没有 macOS 的 CFBundle 问题）。构建脚本只负责把 addon
+ * 从已安装的 Marvis 客户端复制到 signer/lib/win32-x64/。
+ */
+function windowsMarvisRoots() {
+  const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  return [
+    path.join(pf, 'Tencent', 'Marvis'),
+    path.join(pf86, 'Tencent', 'Marvis'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Marvis'),
+    // 本机实际安装位置（非默认盘）
+    'D:\\Program Files\\Tencent\\Marvis',
+  ].filter(Boolean);
+}
+
+function compareVersions(a, b) {
+  const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+/** 返回 { addon, version } 或 null */
+function findWindowsAddon() {
+  const i = process.argv.indexOf('--addon');
+  if (i >= 0 && process.argv[i + 1]) {
+    return { addon: process.argv[i + 1], version: '' };
+  }
+  // 兼容旧的 --lib 参数
+  const j = process.argv.indexOf('--lib');
+  if (j >= 0 && process.argv[j + 1]) {
+    return { addon: process.argv[j + 1], version: '' };
+  }
+
+  const roots = windowsMarvisRoots();
+  for (const root of roots) {
+    for (const p of [
+      path.join(root, 'beacon_napi.node'),
+      path.join(root, 'win32-native', 'beacon_napi.node'),
+    ]) {
+      if (fs.existsSync(p)) return { addon: p, version: '' };
+    }
+  }
+
+  for (const root of roots) {
+    const appDir = path.join(root, 'Application');
+    if (!fs.existsSync(appDir)) continue;
+    let versions = [];
+    try {
+      versions = fs
+        .readdirSync(appDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .filter((v) => /^\d+(\.\d+)+$/.test(v))
+        .sort(compareVersions)
+        .reverse();
+    } catch {
+      continue;
+    }
+    for (const v of versions) {
+      const p = path.join(appDir, v, 'win32-native', 'beacon_napi.node');
+      if (fs.existsSync(p)) return { addon: p, version: v };
+    }
+  }
+  return null;
+}
+
+function buildWindows(libDir) {
+  log(`Windows：使用官方 beacon_napi.node（不编译 Go）`);
+  const found = findWindowsAddon();
+  if (!found) {
+    log('❌ 未找到 beacon_napi.node');
+    log('   请先安装 Windows 版 Marvis 客户端，或用 --addon <path> 指定：');
+    log('     node scripts/build-signer.js --addon "C:\\...\\win32-native\\beacon_napi.node"');
+    log('   搜索过的目录：');
+    for (const root of windowsMarvisRoots()) log(`     ${path.join(root, 'Application', '<版本>', 'win32-native')}`);
+    process.exit(1);
+  }
+
+  const srcScript = path.join(ROOT, 'src', 'signer-win.js');
+  if (!fs.existsSync(srcScript)) {
+    log(`❌ 缺少签名脚本: ${srcScript}`);
+    process.exit(1);
+  }
+
+  const dst = path.join(libDir, 'beacon_napi.node');
+  log(`复制 addon: ${found.addon}`);
+  fs.copyFileSync(found.addon, dst);
+
+  /**
+   * qimei.dll 是 addon 运行时动态加载的依赖（不在 PE 导入表里）。
+   * 只复制 beacon_napi.node 时 init 会返回 0，但 getQimei() 永远为空 ——
+   * 这是一个很隐蔽的坑，必须一起复制。
+   */
+  const srcQimei = path.join(path.dirname(found.addon), 'qimei.dll');
+  if (fs.existsSync(srcQimei)) {
+    const dstQimei = path.join(libDir, 'qimei.dll');
+    log(`复制 qimei.dll: ${srcQimei}`);
+    fs.copyFileSync(srcQimei, dstQimei);
+  } else {
+    log(`⚠️  未找到 qimei.dll（应与 beacon_napi.node 同目录）`);
+    log(`   addon 会 init 成功但 qimei 恒为空，请用 --addon 指向完整 win32-native 目录`);
+  }
+
+  // VERSION 供 index.js 拼 clientVersion（可用 MARVIS_CLIENT_VERSION 覆盖）
+  if (found.version) {
+    fs.writeFileSync(path.join(libDir, 'VERSION'), `${found.version}\n`, 'utf-8');
+    log(`客户端版本: ${found.version}`);
+  }
+
+  log(`✅ 完成`);
+  log(`   addon: ${dst}`);
+  log(`   signer: ${srcScript}`);
+}
+
 /* ------------------------------ 主流程 ------------------------------ */
 
 const pd = platformDir();
@@ -54,6 +176,11 @@ const binDir = path.join(SIGNER_ROOT, 'bin', pd);
 const libDir = path.join(SIGNER_ROOT, 'lib', pd);
 fs.mkdirSync(binDir, { recursive: true });
 fs.mkdirSync(libDir, { recursive: true });
+
+if (process.platform === 'win32') {
+  buildWindows(libDir);
+  process.exit(0);
+}
 
 /* 1. 编译 Go */
 const outBin = path.join(binDir, process.platform === 'win32' ? 'marvis-signer.exe' : 'marvis-signer');

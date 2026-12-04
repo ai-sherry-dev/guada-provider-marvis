@@ -21,6 +21,17 @@
 const fs = require('fs');
 const path = require('path');
 
+/*
+ * 开发/热重载：宿主的 reloadExternalPlugin 只清入口 index.js 的 require 缓存，
+ * src/*.js 会残留旧代码（改了 login.js 却仍走旧逻辑）。入口每次重新执行时
+ * 清掉本插件目录下的模块缓存，让 reload 真正加载新代码。
+ */
+for (const key of Object.keys(require.cache)) {
+  if (key.startsWith(__dirname + path.sep) && key !== __filename) {
+    delete require.cache[key];
+  }
+}
+
 const { SignerClient } = require('./src/signer-client');
 const { MarvisAdapter } = require('./src/adapter');
 const login = require('./src/login');
@@ -33,7 +44,29 @@ const APP_KEY = {
   linux: '0MAC06Y3ZMNM1MH4',
 };
 
-const CLIENT_VERSION = '1.60.1111';
+/** 各平台客户端版本（写进 MarvisExt.clientVersion；与官方客户端版本保持一致） */
+const CLIENT_VERSION_BY_PLATFORM = {
+  darwin: '1.60.1111',
+  win32: '1.60.3600.59',
+};
+
+/** 从构建脚本写入的 VERSION 文件读取 Windows 客户端版本（可选） */
+function readWinClientVersion() {
+  if (process.platform !== 'win32') return '';
+  try {
+    return fs
+      .readFileSync(path.join(__dirname, 'signer', 'lib', 'win32-x64', 'VERSION'), 'utf-8')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+const CLIENT_VERSION =
+  process.env.MARVIS_CLIENT_VERSION ||
+  readWinClientVersion() ||
+  CLIENT_VERSION_BY_PLATFORM[process.platform] ||
+  '1.60.1111';
 
 /**
  * 把各种来源的凭据对象统一成内部形状。
@@ -344,7 +377,6 @@ class MarvisProviderPlugin {
           `插件包未包含 ${process.platform}-${process.arch} 的签名组件。`,
       );
     }
-
     /*
      * 签名库不随包分发 —— 运行时从本机 Marvis 客户端定位。
      * 找不到时 signer.init() 会抛出带手工指引的错误（LIB_NOT_FOUND）。

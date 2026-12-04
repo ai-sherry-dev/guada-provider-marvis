@@ -46,31 +46,42 @@ guada 后端 (Electron Node)
      ├─ index.js           注册 marvis 协议适配器
      ├─ src/adapter.js     请求组装 / SSE 解析 / 图片转 data URI
      ├─ src/signer-client.js
-     └─ spawn signer/bin/<platform>/marvis-signer
-          ├─ stdin/stdout JSONL 协议（零端口）
-          └─ dlopen signer/lib/<platform>/libbeacon_wrapper.dylib
-               └─ qimei36 + uskey 现签
+     ├─ macOS：spawn signer/bin/darwin-*/marvis-signer
+     │    ├─ stdin/stdout JSONL 协议（零端口）
+     │    └─ dlopen signer/lib/darwin-*/libbeacon_wrapper.dylib
+     │         └─ qimei36 + uskey 现签
+     └─ Windows：spawn <electron|node> src/signer-win.js
+          ├─ 同样的 stdin/stdout JSONL 协议
+          └─ require signer/lib/win32-x64/beacon_napi.node
+               └─ qimei.dll（同目录，运行时动态加载）
 ```
+
+macOS 必须把签名放在独立二进制里（Beacon 的 `CFBundleGetMainBundle` 在
+Electron 内会异常）；Windows 没有这个问题，官方客户端本身就用
+`beacon_napi.node` 在 Node/Electron 里签名，所以 Windows 直接复用该 addon。
 
 ## 插件自带的组件
 
 ```
 signer/
 ├── bin/
-│   └── darwin-arm64/marvis-signer      Go 二进制，我们自己的，随包分发
+│   └── darwin-arm64/marvis-signer      Go 二进制，我们自己的，随包分发（2.4 MB，已 strip）
 └── lib/
-    └── darwin-arm64/                   签名库，**不随包分发**
+    ├── darwin-arm64/                   签名库，**不随包分发**（运行时扫描本机 Marvis）
+    └── win32-x64/                      Windows addon 本地放置（不入库）
 ```
 
-**只有 Go 二进制随包**（2.4 MB，已 strip）。
+**只有 macOS 的 Go 二进制随包**。签名库是腾讯的私有资产，公开仓库分发有版权
+风险，所以**运行时从你本机的 Marvis 客户端定位**。
 
-签名库（`libbeacon_wrapper.dylib` + `BeaconAPI_Base.framework`）是腾讯的私有资产，
-公开仓库分发有版权风险，所以**运行时从你本机的 Marvis 客户端定位**。
+Windows 不走 Go 二进制：官方客户端本身就用 `beacon_napi.node` 在 Node/Electron
+里签名，插件由 `src/signer-win.js`（随仓库分发）在独立 Node 子进程里 require
+该 addon。`beacon_napi.node` 与同目录的 `qimei.dll` 同样**不入库**。
 
 ### 签名库的查找顺序
 
-1. 环境变量 `MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib`
-2. 插件目录 `signer/lib/<platform>/`（用户手动放置）
+1. 环境变量 `MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib`（Windows 指向 `beacon_napi.node`）
+2. 插件目录 `signer/lib/<platform>/`（用户手动放置，或 Windows 构建脚本复制）
 3. **自动扫描本机 Marvis 客户端**
 
 macOS 的扫描方式：
@@ -79,10 +90,13 @@ macOS 的扫描方式：
 - Spotlight：`mdfind 'kMDItemCFBundleIdentifier == "com.tencent.mac.marvis"'`
   （能覆盖改名或装在非标准目录的副本）
 
-Windows：
+Windows 的扫描方式：
 
-- 固定路径：`%LOCALAPPDATA%\Programs\Marvis`、`C:\Program Files\Marvis`
+- 固定路径：`%LOCALAPPDATA%\Programs\Marvis`、`C:\Program Files\Marvis`、
+  `D:\Program Files\Tencent\Marvis`
 - 注册表：`HKCU\Software\Tencent\Marvis` 的 `InstallPath`
+- 实际取 `Application/<版本>\win32-native\beacon_napi.node`；
+  **必须同目录有 `qimei.dll`**，否则跳过该候选
 
 ### 找不到时会怎样
 
@@ -93,13 +107,18 @@ Windows：
   从 https://marvis.qq.com 下载并安装。插件会自动取库。
 
 【方式二】手动放置
-  cp "/Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib" \
-     "<插件目录>/signer/lib/darwin-arm64/"
-  cp -R "/Applications/Marvis.app/Contents/Frameworks/BeaconAPI_Base.framework" \
-     "<插件目录>/signer/lib/darwin-arm64/"
+  macOS:
+    cp "/Applications/Marvis.app/Contents/Resources/bin/libbeacon_wrapper.dylib" \
+       "<插件目录>/signer/lib/darwin-arm64/"
+    cp -R "/Applications/Marvis.app/Contents/Frameworks/BeaconAPI_Base.framework" \
+       "<插件目录>/signer/lib/darwin-arm64/"
+  Windows:
+    把 win32-native\beacon_napi.node 和 qimei.dll 一起复制到
+    "<插件目录>\signer\lib\win32-x64\"
 
 【方式三】环境变量
-  MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib
+  macOS:   MARVIS_BEACON_LIB=/path/to/libbeacon_wrapper.dylib
+  Windows: MARVIS_BEACON_LIB=C:\path\to\win32-native\beacon_napi.node
 ```
 
 放好之后点「重新扫描」即可，不用重启。
@@ -131,9 +150,12 @@ openid:access:guid:loginType
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| macOS arm64 | ✅ 已验证 | |
-| Windows x64 | ⏳ 待构建 | 需要从 Windows 版 Marvis 客户端提取 `beacon_wrapper.dll` 等 |
+| macOS arm64 | ✅ 已验证 | Go 二进制 + dylib/framework |
+| Windows x64 | ✅ 已验证（2026-12-04） | 官方 `beacon_napi.node` + `qimei.dll`，Node 子进程签名 |
 | Linux | ❌ 官方无客户端 | |
+
+> Windows 的 addon / DLL 含腾讯二进制，**不入库**；首次使用需在本机
+> 运行 `node scripts/build-signer.js`，从已安装的官方客户端提取（见下文）。
 
 ## 构建
 
@@ -145,12 +167,51 @@ node scripts/build-signer.js
 node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
 ```
 
-构建脚本会：
+**macOS**：构建脚本会：
 
 1. `go build -trimpath -ldflags="-s -w"` 出当前平台的二进制 → `signer/bin/<platform>/`
 2. **只有给了 `--lib`** 才复制库并修正 rpath + 重签（`install_name_tool` 会破坏签名，
    不重签进程会被 SIGKILL，退出码 137）
 3. 库不会被提交进仓库（`.gitignore` 已排除 `signer/lib/*/`）
+
+指定 Beacon 库位置：
+
+```bash
+node scripts/build-signer.js --lib /path/to/libbeacon_wrapper.dylib
+```
+
+**Windows**：不编译 Go。脚本会自动搜索已安装的 Marvis 客户端
+（`%ProgramFiles%\Tencent\Marvis\Application\<版本>\win32-native`、
+`D:\Program Files\Tencent\Marvis\...` 等），把
+`beacon_napi.node` 与 `qimei.dll` 复制到 `signer/lib/win32-x64/`，
+并把客户端版本写入 `VERSION`（供 `clientVersion` 使用）。
+
+```bat
+:: 自动查找
+node scripts\build-signer.js
+
+:: 或手动指定 addon 路径（同目录必须带 qimei.dll）
+node scripts\build-signer.js --addon "D:\Program Files\Tencent\Marvis\Application\1.60.3600.59\win32-native\beacon_napi.node"
+```
+
+Windows 只需要这两步之一，不需要装 Go。运行时：
+
+- `SignerClient` 在 win32 下 spawn `src/signer-win.js`；
+- 打包版 guada 的 `process.execPath` 是 Electron，会自动加
+  `ELECTRON_RUN_AS_NODE=1` 以纯 Node 模式运行脚本；
+- 客户端版本可用环境变量 `MARVIS_CLIENT_VERSION` 覆盖；
+- 如果插件目录里没有 addon，但本机装了 Marvis 客户端，运行时会自动回退到
+  `Application/<版本>/win32-native/beacon_napi.node`（同目录自带 qimei.dll），
+  所以从 git 直接安装也能开箱即用（前提是客户端已安装）。
+
+### Windows 已知坑
+
+1. **只复制 `beacon_napi.node` 不够**：`init` 返回 0，但 `getQimei()` 恒为空。
+   必须同时复制同目录的 `qimei.dll`（addon 运行时动态加载，不在 PE 导入表里）。
+2. **不要在 init 前用 `readline` 接管 stdin**：实测会让 addon 的 qimei 异步
+   初始化卡住。`src/signer-win.js` 改用手动 `data` 监听切行。
+3. addon / DLL 含腾讯二进制，已被 `.gitignore` 排除，发布仓库时由使用者
+   本地构建提取。
 
 ## 协议细节（实测）
 

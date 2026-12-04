@@ -1,7 +1,7 @@
 {
   "id": "provider-marvis",
   "name": "腾讯 Marvis",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "腾讯 Marvis（yybadaccess）供应商：本地设备指纹现签 uskey，按平台自动选择签名实现",
   "author": "ai-sherry-dev",
   "category": "user",

@@ -1,21 +1,27 @@
 /**
- * signer-client：管理 marvis-signer 独立二进制子进程。
+ * signer-client：管理 marvis-signer 独立签名进程。
  *
- * 为什么是独立二进制而不是 Node addon 或 fork node：
+ * 为什么 macOS 要独立二进制而不是 Node addon：
  *   Beacon SDK 靠 CFBundleGetMainBundle 判断运行环境。在 Electron 进程里
  *   mainBundle 是 Electron 伪造的（bundleID=com.test.dmg），Beacon 内部
  *   CFArrayGetCount 异常，qimei 恒为空 —— 加了 --no-sandbox 也一样。
- *   官方客户端同样避开这点，把签名放在独立进程里。
+ *   官方客户端同样避开这一点，把签名放在独立进程里。
  *
  *   独立二进制（bundleID=nil）+ 用户本机 Marvis 的 dylib/framework，
- *   在 Electron 下 spawn 出来签名完全正常，且不要求用户机器有 node / Python。
+ *   在 Electron 下 spawn 出来签名完全正常。
  *
- * ⚠ 签名库**不随插件分发**（那是腾讯的私有资产，公开仓库分发有版权风险）。
+ * ⚠ 签名库**不随插件分发**（腾讯私有资产，公开仓库分发有版权风险）。
  *   运行时按以下顺序定位：
  *     1. 环境变量 MARVIS_BEACON_LIB（显式指定，最高优先）
  *     2. 插件内 signer/lib/<platform>/（用户手动放置）
  *     3. 本机 Marvis 客户端的已知安装位置（自动扫描）
  *   找不到时给出可操作的手工指引，而不是崩一个 ENOENT。
+ *
+ * Windows 差异：
+ *   Windows 没有 CFBundle 问题，官方客户端本身就是用 `beacon_napi.node`
+ *   在 Node/Electron 里签名。因此 win32 下不走 Go 二进制，而是 spawn
+ *   `src/signer-win.js`（Electron 会加 ELECTRON_RUN_AS_NODE=1），
+ *   由它 require 同目录的官方 addon（必须同时有 qimei.dll）。
  *
  * 通信：stdin/stdout，一行一个 JSON（JSONL）。零 TCP 端口。
  */
@@ -40,6 +46,20 @@ function platformDir() {
 
 function binName() {
   return process.platform === 'win32' ? 'marvis-signer.exe' : 'marvis-signer';
+}
+
+/**
+ * Windows 不使用 Go 二进制：直接复用官方客户端自带的 `beacon_napi.node`，
+ * 由一个 Node 脚本实现同样的 JSONL 协议。脚本放在 src/ 下（随仓库分发），
+ * addon 放在 signer/lib/win32-x64/（从官方客户端提取，不入库）。
+ */
+function winSignerScript() {
+  return path.join(__dirname, 'signer-win.js');
+}
+
+/** 当前平台的签名进程入口是否是 .js（需要 Node/Electron 运行） */
+function isJsSigner(binPath) {
+  return /\.(c|m)?js$/i.test(binPath || '');
 }
 
 /* ---------------------------- Marvis 客户端扫描 ---------------------------- */
@@ -103,16 +123,79 @@ function winMarvisDirs() {
     const m = r.match(/InstallPath\s+REG_\w+\s+(.+)/i);
     if (m) out.add(m[1].trim());
   } catch {}
+
+  /* 非默认盘安装（本机实测常见于 D 盘） */
+  out.add('D:\\Program Files\\Tencent\\Marvis');
   return [...out];
 }
 
 /**
- * 扫描本机的签名库。返回 { lib, framework, source } 或 null。
+ * Windows addon 是否可用：beacon_napi.node 必须与 qimei.dll 同目录。
+ *
+ * 只复制 addon 时 init 会返回 0，但 getQimei() 恒为空 —— 这是一个
+ * 很隐蔽的坑，所以在这里直接排除缺 qimei.dll 的候选。
+ */
+function winAddonUsable(addonPath) {
+  if (!addonPath || !fs.existsSync(addonPath)) return false;
+  return fs.existsSync(path.join(path.dirname(addonPath), 'qimei.dll'));
+}
+
+/**
+ * 在已安装的 Windows Marvis 客户端里找可用的 beacon_napi.node。
+ * 返回 addon 绝对路径或 null。
+ */
+function findWindowsAddon() {
+  const roots = winMarvisDirs();
+
+  for (const root of roots) {
+    for (const p of [
+      path.join(root, 'beacon_napi.node'),
+      path.join(root, 'win32-native', 'beacon_napi.node'),
+    ]) {
+      if (winAddonUsable(p)) return p;
+    }
+  }
+
+  const cmp = (a, b) => {
+    const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const d = (pa[i] || 0) - (pb[i] || 0);
+      if (d) return d;
+    }
+    return 0;
+  };
+
+  for (const root of roots) {
+    const appDir = path.join(root, 'Application');
+    if (!fs.existsSync(appDir)) continue;
+    let versions = [];
+    try {
+      versions = fs
+        .readdirSync(appDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .filter((v) => /^\d+(\.\d+)+$/.test(v))
+        .sort(cmp)
+        .reverse();
+    } catch {
+      continue;
+    }
+    for (const v of versions) {
+      const p = path.join(appDir, v, 'win32-native', 'beacon_napi.node');
+      if (winAddonUsable(p)) return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * 扫描本机的签名库。返回 { lib, framework, source, kind } 或 null。
  *
  * macOS 需要两个文件：
  *   libbeacon_wrapper.dylib               （在 Contents/Resources/bin/）
  *   BeaconAPI_Base.framework              （在 Contents/Frameworks/）
- * Windows 需要 beacon_wrapper.dll 及其同目录兄弟 dll。
+ * Windows 需要 beacon_napi.node + qimei.dll（在 win32-native/）。
  */
 function scanMarvisLibraries() {
   if (process.platform === 'darwin') {
@@ -120,18 +203,26 @@ function scanMarvisLibraries() {
       const lib = path.join(app, 'Contents', 'Resources', 'bin', 'libbeacon_wrapper.dylib');
       const fw = path.join(app, 'Contents', 'Frameworks', 'BeaconAPI_Base.framework');
       if (fs.existsSync(lib)) {
-        return { lib, framework: fs.existsSync(fw) ? fw : null, source: app };
+        return {
+          lib,
+          framework: fs.existsSync(fw) ? fw : null,
+          source: app,
+          kind: 'native',
+        };
       }
     }
     return null;
   }
 
   if (process.platform === 'win32') {
-    for (const dir of winMarvisDirs()) {
-      const lib = path.join(dir, 'beacon_wrapper.dll');
-      if (fs.existsSync(lib)) {
-        return { lib, framework: null, source: dir };
-      }
+    const addon = findWindowsAddon();
+    if (addon) {
+      return {
+        lib: addon,
+        framework: null,
+        source: path.dirname(addon),
+        kind: 'napi',
+      };
     }
     return null;
   }
@@ -178,15 +269,18 @@ function manualGuide() {
       '',
       '【方式一】安装 Marvis 客户端（推荐）',
       '  从 https://marvis.qq.com 下载 Windows 版并安装。',
-      '  插件会自动从安装目录取库。',
+      '  插件会自动从安装目录的 win32-native 取 beacon_napi.node + qimei.dll。',
       '',
       '【方式二】手动放置',
-      '  把 Marvis 安装目录下的 beacon_wrapper.dll（以及同目录的',
-      '  qimei.dll / beacon_sdk.dll）复制到：',
+      '  把 Marvis 安装目录 win32-native 下的这两个文件一起复制到：',
       '    <插件目录>\\signer\\lib\\' + platformDir() + '\\',
+      '    beacon_napi.node',
+      '    qimei.dll          （必须同目录；缺了 init 成功但 qimei 恒为空）',
       '',
       '【方式三】用环境变量指定',
-      '  MARVIS_BEACON_LIB=C:\\path\\to\\beacon_wrapper.dll',
+      '  MARVIS_BEACON_LIB=C:\\path\\to\\win32-native\\beacon_napi.node',
+      '',
+      '  放好后点「重新扫描」，不用重启。',
     ].join('\n');
   }
 
@@ -231,7 +325,9 @@ class SignerClient {
     this.timeout = opts.timeout || DEFAULT_TIMEOUT;
     this.binPath = opts.binPath || null;
     this.libPath = opts.libPath || null;
+    this.libFramework = opts.libFramework || null;
     this.libSource = null;
+    this.libKind = null;
     this.child = null;
     this.seq = 0;
     this.pending = new Map();
@@ -241,17 +337,21 @@ class SignerClient {
     this.inited = false;
   }
 
-  /** 二进制路径：只在插件目录里（Go 二进制是我们自己的，随包分发没问题） */
+  /** 二进制路径：Windows 是 Node 脚本；其它平台是随包 Go 二进制 */
   resolveBin() {
     if (!this.binPath) {
-      const dir = path.join(this.rootDir, 'bin', platformDir());
-      this.binPath = path.resolve(dir, binName());
+      if (process.platform === 'win32') {
+        this.binPath = path.resolve(winSignerScript());
+      } else {
+        const dir = path.join(this.rootDir, 'bin', platformDir());
+        this.binPath = path.resolve(dir, binName());
+      }
     }
     return this.binPath;
   }
 
   libFileName() {
-    if (process.platform === 'win32') return 'beacon_wrapper.dll';
+    if (process.platform === 'win32') return 'beacon_napi.node';
     if (process.platform === 'linux') return 'libbeacon_wrapper.so';
     return 'libbeacon_wrapper.dylib';
   }
@@ -259,7 +359,7 @@ class SignerClient {
   /**
    * 定位签名库：环境变量 → 插件内 → 扫描本机 Marvis 客户端。
    *
-   * 返回 { lib, framework, source }；找不到返回 null（调用方给手工指引）。
+   * 返回 { lib, framework, source, kind }；找不到返回 null（调用方给手工指引）。
    */
   resolveLib() {
     if (this.libPath) {
@@ -268,23 +368,46 @@ class SignerClient {
         lib: this.libPath,
         framework: this.libFramework || guessFramework(this.libPath),
         source: this.libSource || 'explicit',
+        kind: this.libKind || (process.platform === 'win32' ? 'napi' : 'native'),
       };
     }
 
     /* 1. 环境变量 */
-    const env = String(process.env.MARVIS_BEACON_LIB || '').trim();
+    const env = String(
+      process.env.MARVIS_BEACON_LIB || process.env.MARVIS_SIGNER_LIB || '',
+    ).trim();
     if (env && fs.existsSync(env)) {
-      this.libPath = path.resolve(env);
-      this.libSource = 'env';
-      return { lib: this.libPath, framework: guessFramework(this.libPath), source: 'env' };
+      const usable =
+        process.platform === 'win32'
+          ? winAddonUsable(env)
+          : true;
+      if (usable) {
+        this.libPath = path.resolve(env);
+        this.libSource = 'env';
+        this.libKind = process.platform === 'win32' ? 'napi' : 'native';
+        return {
+          lib: this.libPath,
+          framework: guessFramework(this.libPath),
+          source: 'env',
+          kind: this.libKind,
+        };
+      }
     }
 
-    /* 2. 插件目录（用户手动放） */
+    /* 2. 插件目录（用户手动放 / build-signer 复制） */
     const local = path.resolve(this.rootDir, 'lib', platformDir(), this.libFileName());
-    if (fs.existsSync(local)) {
+    const localUsable =
+      process.platform === 'win32' ? winAddonUsable(local) : fs.existsSync(local);
+    if (localUsable) {
       this.libPath = local;
       this.libSource = 'plugin';
-      return { lib: local, framework: guessFramework(local), source: 'plugin' };
+      this.libKind = process.platform === 'win32' ? 'napi' : 'native';
+      return {
+        lib: local,
+        framework: guessFramework(local),
+        source: 'plugin',
+        kind: this.libKind,
+      };
     }
 
     /* 3. 扫描本机 Marvis 客户端 */
@@ -292,6 +415,7 @@ class SignerClient {
     if (found) {
       this.libPath = found.lib;
       this.libSource = 'marvis-app';
+      this.libKind = found.kind || (process.platform === 'win32' ? 'napi' : 'native');
       return found;
     }
 
@@ -305,15 +429,21 @@ class SignerClient {
     try {
       lib = this.resolveLib();
     } catch {}
+    const addonDir = lib && lib.kind === 'napi' ? path.dirname(lib.lib) : null;
     return {
       platform: platformDir(),
       bin,
       binExists: fs.existsSync(bin),
       lib: lib ? lib.lib : null,
       libSource: lib ? lib.source : null,
+      libKind: lib ? lib.kind : null,
       framework: lib ? lib.framework : null,
+      qimei: addonDir ? path.join(addonDir, 'qimei.dll') : null,
+      qimeiExists: addonDir ? fs.existsSync(path.join(addonDir, 'qimei.dll')) : null,
       searched: {
-        env: String(process.env.MARVIS_BEACON_LIB || '') || null,
+        env:
+          String(process.env.MARVIS_BEACON_LIB || process.env.MARVIS_SIGNER_LIB || '') ||
+          null,
         pluginDir: path.resolve(this.rootDir, 'lib', platformDir()),
         marvisApps: process.platform === 'darwin' ? macMarvisApps() : winMarvisDirs(),
       },
@@ -327,8 +457,8 @@ class SignerClient {
     const bin = this.resolveBin();
     if (!fs.existsSync(bin)) {
       throw new Error(
-        `找不到 signer 二进制: ${bin}\n` +
-          `当前平台 ${platformDir()}。请确认插件包里 signer/bin/${platformDir()}/ 存在。`,
+        `找不到 signer 入口: ${bin}\n` +
+          `当前平台 ${platformDir()}。请确认插件包里 signer/bin/${platformDir()}/ 或 src/signer-win.js 存在。`,
       );
     }
 
@@ -360,10 +490,25 @@ class SignerClient {
         : fwParent;
     }
 
-    const child = spawn(bin, [], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: childEnv,
-    });
+    let child;
+    if (isJsSigner(bin)) {
+      child = spawn(process.execPath, [bin], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // 不要用插件目录作为 cwd：Windows 上子进程持有 cwd 会让插件目录无法删除/更新。
+        cwd: os.homedir(),
+        env: {
+          ...childEnv,
+          // 打包版 guada 的 process.execPath 是 Electron 可执行文件；
+          // ELECTRON_RUN_AS_NODE 让它在子进程里以纯 Node 模式运行脚本。
+          ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+        },
+      });
+    } else {
+      child = spawn(bin, [], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+    }
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
@@ -489,8 +634,9 @@ class SignerClient {
       bin: this.binPath,
       lib: this.libPath,
       libSource: this.libSource,
+      libKind: this.libKind,
     };
   }
 }
 
-module.exports = { SignerClient, platformDir, binName };
+module.exports = { SignerClient, platformDir, binName, isJsSigner };
