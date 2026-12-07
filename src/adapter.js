@@ -395,6 +395,18 @@ class MarvisAdapter {
   }
 
   /**
+   * 宿主「获取模型列表」：Marvis 没有公开的模型目录接口，
+   * 槽位表就是可用模型集合，直接同步静态 SLOTS。
+   */
+  async syncRemoteModels() {
+    return SLOTS.map((s) => ({
+      id: s.slot,
+      owned_by: 'marvis',
+      name: s.display,
+    }));
+  }
+
+  /**
    * 解析 providerConfig.apiKey。支持四种输入：
    *
    *   1) 完整凭据 JSON（登录后自动写入，或手动粘）
