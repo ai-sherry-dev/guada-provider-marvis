@@ -4,6 +4,8 @@ description: 腾讯 Marvis（yybadaccess）——本地设备指纹现签 uskey�
 protocol: marvis
 defaultApiUrl: https://yybadaccess.3g.qq.com/v1
 apiKeyOptional: true
+# 插件登录态/凭据自持：多实例共享同一运行时，没有独立语义，只允许一个实例
+multiInstance: false
 avatarUrl: assets/icon.png
 models:
   - modelName: main-auto
