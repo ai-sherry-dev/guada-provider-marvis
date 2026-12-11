@@ -7,7 +7,7 @@
  *
  * 存储位置（按优先级）：
  *   1. MARVIS_CREDS_PATH 环境变量
- *   2. <插件目录>/creds.json
+ *   2. <插件数据目录>/creds.json（api.getDataDir()，权限 0600）
  *
  * ⚠ 文件含 refresh_token，权限设为 0600。
  */
@@ -19,7 +19,8 @@ const os = require('os');
 
 function defaultPath() {
   if (process.env.MARVIS_CREDS_PATH) return process.env.MARVIS_CREDS_PATH;
-  return path.join(__dirname, '..', 'creds.json');
+  const base = process.env.USERDATA_DIR || path.join(os.homedir(), '.guada');
+  return path.join(base, 'plugins-data', 'provider-marvis', 'creds.json');
 }
 
 class CredStore {

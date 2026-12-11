@@ -107,10 +107,10 @@ class MarvisProviderPlugin {
     /**
      * 凭据来源，按优先级：
      *   1. 插件设置 plugin:provider-marvis 的 `credentials`（登录页写入）
-     *   2. 插件目录下的 creds.json（手动放置 / 旧版本）
+     *   2. 插件数据目录下的 creds.json（手动放置 / 旧版本会自动迁移）
      *   3. 供应商配置的 apiKey（用户手动粘贴）
      */
-    this.credStore = new CredStore();
+    this.credStore = new CredStore(this._resolveCredsPath(api));
     let fromSettings = null;
     try {
       fromSettings = await api.getValue?.('credentials', null);
@@ -176,6 +176,33 @@ class MarvisProviderPlugin {
         ? `[provider-marvis] 已加载（${process.platform}/${process.arch}）`
         : `[provider-marvis] 不支持当前平台: ${process.platform}`,
     );
+  }
+
+  /**
+   * 凭据文件放在插件数据目录（api.getDataDir()）。
+   * 旧版本写在安装目录的 creds.json 会被一次性迁移过来（0600），
+   * 避免继续违反「数据不写安装目录」的约定。
+   */
+  _resolveCredsPath(api) {
+    try {
+      const target = path.join(api.getDataDir(), 'creds.json');
+      const legacyDir = api.getPluginDir?.();
+      if (legacyDir) {
+        const legacy = path.join(legacyDir, 'creds.json');
+        if (!fs.existsSync(target) && fs.existsSync(legacy)) {
+          try {
+            fs.copyFileSync(legacy, target);
+            fs.chmodSync(target, 0o600);
+            fs.unlinkSync(legacy);
+          } catch (e) {
+            api.log?.warn?.(`[provider-marvis] 旧凭据迁移失败: ${e.message}`);
+          }
+        }
+      }
+      return target;
+    } catch {
+      return undefined;
+    }
   }
 
   /** 把凭据同时写入插件设置和文件（两处冗余，任一处可用） */
