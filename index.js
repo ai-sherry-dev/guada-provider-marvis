@@ -101,8 +101,8 @@ class MarvisProviderPlugin {
     this.credStore = new CredStore();
   }
 
-  async onLoad(api) {
-    this.api = api;
+  async apply(ctx) {
+    this.ctx = ctx;
 
     /**
      * 凭据来源，按优先级：
@@ -110,12 +110,12 @@ class MarvisProviderPlugin {
      *   2. 插件数据目录下的 creds.json（手动放置 / 旧版本会自动迁移）
      *   3. 供应商配置的 apiKey（用户手动粘贴）
      */
-    this.credStore = new CredStore(this._resolveCredsPath(api));
+    this.credStore = new CredStore(this._resolveCredsPath(ctx));
     let fromSettings = null;
     try {
-      fromSettings = await api.getValue?.('credentials', null);
+      fromSettings = await ctx.storage.getValue('credentials', null);
     } catch {
-      /* 老版本 api 没有 getValue */
+      /* 设置读取失败不阻断加载 */
     }
     this._savedCreds = normalizeStored(fromSettings) || normalizeStored(this.credStore.load());
 
@@ -137,17 +137,17 @@ class MarvisProviderPlugin {
     /* 异步初始化，不阻塞插件加载 */
     this.initPromise = this._initSigner().catch((e) => {
       this.initError = e;
-      api.log?.warn?.(`[provider-marvis] signer 初始化失败: ${e.message}`);
+      ctx.logger.warn(`[provider-marvis] signer 初始化失败: ${e.message}`);
     });
 
-    api.registerProtocolAdapter({
+    ctx.providers.registerProtocolAdapter({
       protocol: 'marvis',
       displayName: '腾讯 Marvis',
       capabilities: { streaming: true, tools: true, vision: true, reasoning: true },
       adapter: this.adapter,
     });
 
-    this._registerLoginRpc(api);
+    this._registerLoginRpc(ctx);
 
     /*
      * 注册前端 UI。
@@ -158,7 +158,7 @@ class MarvisProviderPlugin {
      * 和「设置 → 模型供应商」的分组语义不符，所以放设置页。
      */
     try {
-      api.registerSlot({
+      ctx.slots.register({
         name: 'settings',
         component: 'MarvisLogin',
         mode: 'single',
@@ -167,11 +167,11 @@ class MarvisProviderPlugin {
         meta: { label: '腾讯 Marvis 登录' },
       });
     } catch (e) {
-      api.log?.warn?.(`[provider-marvis] 注册 UI 失败: ${e.message}`);
+      ctx.logger.warn(`[provider-marvis] 注册 UI 失败: ${e.message}`);
     }
 
     const appKey = APP_KEY[process.platform];
-    api.log?.info?.(
+    ctx.logger.info(
       appKey
         ? `[provider-marvis] 已加载（${process.platform}/${process.arch}）`
         : `[provider-marvis] 不支持当前平台: ${process.platform}`,
@@ -179,14 +179,16 @@ class MarvisProviderPlugin {
   }
 
   /**
-   * 凭据文件放在插件数据目录（api.getDataDir()）。
+   * 凭据文件放在插件数据目录（ctx.storage.dataDir / ctx.plugin.dataDir）。
    * 旧版本写在安装目录的 creds.json 会被一次性迁移过来（0600），
    * 避免继续违反「数据不写安装目录」的约定。
    */
-  _resolveCredsPath(api) {
+  _resolveCredsPath(ctx) {
     try {
-      const target = path.join(api.getDataDir(), 'creds.json');
-      const legacyDir = api.getPluginDir?.();
+      const dataDir = ctx.storage?.dataDir || ctx.plugin?.dataDir || '';
+      if (!dataDir) return undefined;
+      const target = path.join(dataDir, 'creds.json');
+      const legacyDir = ctx.plugin?.dir;
       if (legacyDir) {
         const legacy = path.join(legacyDir, 'creds.json');
         if (!fs.existsSync(target) && fs.existsSync(legacy)) {
@@ -195,7 +197,7 @@ class MarvisProviderPlugin {
             fs.chmodSync(target, 0o600);
             fs.unlinkSync(legacy);
           } catch (e) {
-            api.log?.warn?.(`[provider-marvis] 旧凭据迁移失败: ${e.message}`);
+            ctx.logger.warn(`[provider-marvis] 旧凭据迁移失败: ${e.message}`);
           }
         }
       }
@@ -211,7 +213,7 @@ class MarvisProviderPlugin {
     if (!normalized) return;
     this._savedCreds = normalized;
     try {
-      await this.api?.setValue?.('credentials', normalized);
+      await this.ctx?.storage?.setValue?.('credentials', normalized);
     } catch {}
     try {
       this.credStore.save(acct);
@@ -226,10 +228,10 @@ class MarvisProviderPlugin {
    *   marvis_login_submit  → 用户粘回回调 URL，换 token，**返回可直接填入 apiKey 的 JSON**
    *   marvis_login_status  → 查询当前登录状态 / token 剩余有效期
    */
-  _registerLoginRpc(api) {
+  _registerLoginRpc(ctx) {
     const pending = new Map(); // state → { loginType, guid, at }
 
-    api.registerRpc({
+    ctx.rpc.register({
       /**
        * 开始登录。
        * @param {{ loginType?: 'QC'|'WX', openBrowser?: boolean }} args
@@ -254,7 +256,7 @@ class MarvisProviderPlugin {
             await login.openInBrowser(url);
             opened = true;
           } catch (e) {
-            api.log?.warn?.(`[provider-marvis] 打开浏览器失败: ${e.message}`);
+            ctx.logger.warn(`[provider-marvis] 打开浏览器失败: ${e.message}`);
           }
         }
 
@@ -366,7 +368,7 @@ class MarvisProviderPlugin {
       marvis_logout: async () => {
         this._savedCreds = null;
         try {
-          await this.api?.setValue?.('credentials', null);
+          await this.ctx?.storage?.setValue?.('credentials', null);
         } catch {}
         try {
           this.credStore.clear();
@@ -479,5 +481,6 @@ class MarvisProviderPlugin {
 }
 
 module.exports = MarvisProviderPlugin;
+module.exports.default = MarvisProviderPlugin;
 module.exports.MarvisProviderPlugin = MarvisProviderPlugin;
 module.exports.MarvisAdapter = MarvisAdapter;

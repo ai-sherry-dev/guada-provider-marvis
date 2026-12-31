@@ -339,7 +339,7 @@ MIT
 
 两处冗余，任一可用：
 
-1. 插件设置 `plugin:provider-marvis` 的 `credentials` 键（通过 `api.setValue`）
+1. 插件设置 `plugin:provider-marvis` 的 `credentials` 键（通过 `ctx.storage.setValue`）
 2. 插件数据目录下的 `creds.json`（权限 0600；旧版放在安装目录的会自动迁移）
 
 token 临近过期（< 5 分钟）时，适配器会自动用 refresh token 续期并回写。
